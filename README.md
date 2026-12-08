@@ -135,8 +135,21 @@ The simulation parameters are implemented by modifying the parameter.txt file, r
 
 Explore selected simulations performed with PyQuake3D:
 
-- [*Seismic cycles on a planar fault with frictional heterogeneity*](https://www.youtube.com/watch?v=N_yA4uY77C0)
-- [*Seismic cycles on the East Anatolian Fault Zone*](https://www.youtube.com/watch?v=oFy3FSLs3UQ)
+### Seismic cycles on a planar fault with frictional heterogeneity
+
+https://github.com/user-attachments/assets/7fd8f308-eaca-4a7d-8e81-b748df545b9d
+
+[Watch on YouTube](https://www.youtube.com/watch?v=N_yA4uY77C0)
+
+### Seismic cycles on the East Anatolian Fault Zone
+
+https://github.com/user-attachments/assets/c1d9241c-f0cf-4751-a3a2-d873ab781273
+
+[Watch on YouTube](https://www.youtube.com/watch?v=oFy3FSLs3UQ)
+
+### Seismic cycles on Cascadia subduction zone with frequent slow earthquake
+
+https://github.com/user-attachments/assets/ae4c787a-5abf-4e2b-9f08-9a36f61bc76e
 
   
 ## License
