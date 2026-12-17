@@ -34,16 +34,13 @@ def get_cart():
     return _cart_comm
 
 def readPara0(fname):
-    Para0={}
-    f=open(fname,'r')
-    for line in f:
-        #print(line)
-        if ':' in line:
-            tem=line.split(':')
-            #if(tem[0]==)
-            Para0[tem[0].strip()]=tem[1].strip()
-    return Para0
-    
+    parameters = {}
+    with open(fname, encoding='utf-8') as stream:
+        for line in stream:
+            if ':' in line:
+                key, value = line.split(':', 1)
+                parameters[key.strip()] = value.strip()
+    return parameters
 
 
 def readPara(data_dir):
@@ -116,12 +113,15 @@ def readPara(data_dir):
         Para['FTC maximum weakening'] = float(Para0['FTC maximum weakening'])
         Para['FTC weakening velocity'] = float(Para0['FTC weakening velocity'])
         Para['FTC characteristic distance'] = float(Para0['FTC characteristic distance'])
-        Para['FTC k_ref low velocity'] = float(Para0['FTC k_ref low velocity'])
-        Para['FTC k_ref high velocity'] = float(Para0['FTC k_ref high velocity'])
-        Para['FTC Q_app low velocity'] = float(Para0['FTC Q_app low velocity'])
-        Para['FTC Q_app high velocity'] = float(Para0['FTC Q_app high velocity'])
-        Para['FTC T_ref low velocity'] = float(Para0['FTC T_ref low velocity'])
-        Para['FTC T_ref high velocity'] = float(Para0['FTC T_ref high velocity'])
+        # Prefer current keys while accepting earlier published parameter files.
+        for label, key, legacy in (('healing rate', 'k', 'k_ref'),
+                                   ('activation energy', 'Q', 'Q_app'),
+                                   ('reference temperature', 'Tref', 'T_ref')):
+            for speed in ('low', 'high'):
+                new = f'FTC {key} {speed} velocity'
+                old = f'FTC {legacy} {speed} velocity'
+                value = float(Para0[new] if new in Para0 else Para0[old])
+                Para[f'FTC {label} {speed} velocity'] = Para[old] = value
         Para['FTC KQT transition velocity'] = float(Para0['FTC KQT transition velocity'])
         Para['FTC residual target c'] = float(Para0.get('FTC residual target c', '0.0'))
 
@@ -173,6 +173,17 @@ def readPara(data_dir):
         print('No viscosity parameters.')
 
     Para['outputvtu']=Para0['outputvtu']=='True'
+    for key, default in (('output_surface_displacement', 'True'), ('output_surface_velocity', 'False')):
+        value = Para0.get(key, default)
+        if value not in ('True', 'False'):
+            raise ValueError(key + ' must be True or False')
+        Para[key] = value == 'True'
+    surface_spacing = float(Para0.get('output_surface_spacing_km', 4.))
+    surface_padding = float(Para0.get('output_surface_padding_km', 40.))
+    if not np.isfinite([surface_spacing, surface_padding]).all() or surface_spacing <= 0 or surface_padding < 0:
+        raise ValueError('Surface output spacing must be positive and padding must be nonnegative')
+    Para['output_surface_spacing_km'] = surface_spacing
+    Para['output_surface_padding_km'] = surface_padding
     Para['outputSLIPV']=Para0['outputSLIPV']=='True'
     #Para['outputTt']=Para0['outputTt']=='True'
     Para['totaloutputsteps']=int(Para0['totaloutputsteps'])
@@ -180,6 +191,3 @@ def readPara(data_dir):
     
 
     return Para
-    
-    
-

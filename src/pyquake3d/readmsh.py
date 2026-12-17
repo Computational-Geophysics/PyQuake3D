@@ -109,6 +109,102 @@ def read_mshV2(fname,tyK=-1,seprate=False):  #read msh file
 
 import numpy as np
 
+def read_gmsh_sep(filename, scale=1000.0):
+    """Read a Gmsh mesh and separate data by its ``$PhysicalNames`` groups.
+
+    Parameters
+    ----------
+    filename : str or path-like
+        Gmsh mesh file readable by :mod:`meshio`.
+    scale : float, optional
+        Coordinate multiplier. The Gmsh geometry in this project is written
+        in km, so the default converts returned node coordinates to metres,
+        consistent with :func:`read_gmsh`.
+
+    Returns
+    -------
+    dict
+        Maps each physical name to a dictionary with ``nodes``, ``elements``,
+        ``physical_tag``, and ``dimension``. ``nodes`` contains only nodes
+        used by that physical group; every connectivity array in ``elements``
+        is re-numbered locally using one-based indices. ``elements`` is keyed
+        by meshio cell type, e.g. ``"triangle"`` or ``"tetra"``.
+
+    Examples
+    --------
+    >>> groups = read_gmsh_sep("vertical_fault_volume.msh")
+    >>> fault_nodes = groups["VerticalFault"]["nodes"]
+    >>> fault_triangles = groups["VerticalFault"]["elements"]["triangle"]
+    >>> host_tetrahedra = groups["HostVolume"]["elements"]["tetra"]
+    """
+    mesh = meshio.read(filename)
+    physical_data = mesh.cell_data.get("gmsh:physical")
+    if physical_data is None:
+        raise ValueError(
+            "The mesh has no Gmsh physical groups. Define Physical Surface "
+            "or Physical Volume entities before exporting it."
+        )
+
+    # meshio stores a Gmsh physical name as {name: [tag, dimension]}.
+    physical_names = {
+        (int(data[1]), int(data[0])): name
+        for name, data in mesh.field_data.items()
+    }
+    cell_dimensions = {
+        "vertex": 0,
+        "line": 1,
+        "triangle": 2,
+        "quad": 2,
+        "polygon": 2,
+        "tetra": 3,
+        "hexahedron": 3,
+        "wedge": 3,
+        "pyramid": 3,
+    }
+
+    # A physical group may cover several Gmsh entities/cell blocks. Collect
+    # them first, then make one compact, locally indexed node list per group.
+    collected = {}
+    for cell_block, tags in zip(mesh.cells, physical_data):
+        cell_type = cell_block.type
+        if cell_type not in cell_dimensions:
+            raise ValueError(f"Unsupported cell type in physical group: {cell_type}")
+
+        dimension = cell_dimensions[cell_type]
+        tags = np.asarray(tags)
+        for tag in np.unique(tags):
+            tag = int(tag)
+            name = physical_names.get(
+                (dimension, tag), f"Physical_{dimension}D_tag_{tag}"
+            )
+            key = (name, tag, dimension)
+            collected.setdefault(key, {}).setdefault(cell_type, []).append(
+                np.asarray(cell_block.data)[tags == tag]
+            )
+
+    groups = {}
+    for (name, tag, dimension), cell_types in collected.items():
+        global_cells = {
+            cell_type: np.concatenate(blocks, axis=0)
+            for cell_type, blocks in cell_types.items()
+        }
+        used_nodes = np.unique(
+            np.concatenate([cells.ravel() for cells in global_cells.values()])
+        )
+        global_to_local = np.full(mesh.points.shape[0], -1, dtype=int)
+        global_to_local[used_nodes] = np.arange(used_nodes.size)
+
+        groups[name] = {
+            "nodes": mesh.points[used_nodes] * scale,
+            "elements": {
+                cell_type: global_to_local[cells] + 1
+                for cell_type, cells in global_cells.items()
+            },
+            "physical_tag": tag,
+            "dimension": dimension,
+        }
+
+    return groups
 
 
 

@@ -69,18 +69,31 @@ class BatchedMatVecPreprocessor:
         U_list.append(torch.from_numpy(np.ascontiguousarray(U)).double())
         V_list.append(torch.from_numpy(np.ascontiguousarray(V)).double())
 
-    @torch.no_grad()
-    def _transfer_hmatrix_grouped(self, hmatrix_list, Ne):
-        """Bucket equal-sized blocks for batched GPU matrix multiplication."""
-        requested_device = str(self.device_trans)
-        if requested_device.startswith('cuda') and torch.cuda.is_available():
-            self.device = torch.device(requested_device)
-        else:
-            self.device = torch.device('cpu')
+    @staticmethod
+    def _element_positions(count, indices):
+        if indices is None:
+            return np.arange(count, dtype=np.int64), count
+        indices = np.asarray(indices, dtype=np.int64)
+        if (indices.ndim != 1 or np.any(indices < 0) or np.any(indices >= count)
+                or len(np.unique(indices)) != len(indices)):
+            raise ValueError("Expected unique element indices within the H-matrix")
+        positions = np.full(count, -1, dtype=np.int64)
+        positions[indices] = np.arange(len(indices), dtype=np.int64)
+        return positions, len(indices)
 
+    @torch.no_grad()
+    def _transfer_hmatrix_grouped(self, hmatrix_list, Ne, *,
+                                source_indices=None, receiver_indices=None,
+                                include_normal=True, include_tensile=True):
+        """Bucket equal-sized blocks and transfer their packed factors once."""
+        requested = torch.device(self.device_trans)
+        self.device = requested if requested.type == 'cuda' and torch.cuda.is_available() else torch.device('cpu')
         self.Ne = int(Ne)
-        aca_buckets = {}
-        dense_buckets = {}
+        row_positions, self.nreceivers = self._element_positions(self.Ne, receiver_indices)
+        col_positions, self.nsources = self._element_positions(self.Ne, source_indices)
+        self.ncomponents = 3 if include_normal else 2
+        self.include_tensile = include_tensile
+        aca_buckets, dense_buckets = {}, {}
         for block in hmatrix_list:
             rows = np.asarray(block.row_cluster, dtype=np.int64)
             cols = np.asarray(block.col_cluster, dtype=np.int64)
@@ -88,80 +101,57 @@ class BatchedMatVecPreprocessor:
                 raise ValueError("H-matrix block contains an invalid receiver index")
             if np.any(cols < 0) or np.any(cols >= self.Ne):
                 raise ValueError("H-matrix block contains an invalid source index")
+            rows, cols = row_positions[rows], col_positions[cols]
+            if np.any(rows < 0) or np.any(cols < 0):
+                raise ValueError("Compact H-matrix indices omit elements used by a block")
+            nrow, ncol = len(rows), len(cols)
 
             if getattr(block, 'judaca', False):
                 A = np.asarray(block.A, dtype=np.float64)
                 B = np.asarray(block.B, dtype=np.float64)
-                expected_rows = 3 * len(rows)
-                expected_cols = 3 * len(cols)
-                if (A.ndim != 2 or B.ndim != 2 or
-                        A.shape[0] != expected_rows or
-                        B.shape[1] != expected_cols or
-                        A.shape[1] != B.shape[0]):
-                    raise ValueError(
-                        "Invalid compressed block dimensions: "
-                        f"A{A.shape}, B{B.shape}; expected "
-                        f"({expected_rows}, rank) @ (rank, {expected_cols})"
-                    )
-                key = (len(rows), len(cols), A.shape[1])
-                bucket = aca_buckets.setdefault(
-                    key, {'A': [], 'B_sd': [], 'B_t': [], 'rows': [], 'cols': []}
-                )
-                bucket['A'].append(torch.from_numpy(np.ascontiguousarray(A)))
-                # Store the common strike/dip path contiguously.  Keeping the
-                # tensile columns separately preserves the full 3-component
-                # operation without increasing the total factor storage.
-                B_by_element = B.reshape(B.shape[0], len(cols), 3)
+                if (A.ndim != 2 or B.ndim != 2 or A.shape[0] != 3*nrow
+                        or B.shape[1] != 3*ncol or A.shape[1] != B.shape[0]):
+                    raise ValueError(f"Invalid ACA dimensions A{A.shape}, B{B.shape} "
+                                     f"for a {nrow} by {ncol} block")
+                inner_rank = A.shape[1]
+                if not inner_rank:
+                    continue
+                key = (nrow, ncol, inner_rank)
+                bucket = aca_buckets.setdefault(key, {'A': [], 'B_sd': [], 'rows': [], 'cols': []})
+                active_A = A.reshape(nrow, 3, inner_rank)[:, :self.ncomponents]
+                source_B = B.reshape(inner_rank, ncol, 3)
+                bucket['A'].append(torch.from_numpy(
+                    np.ascontiguousarray(active_A).reshape(nrow*self.ncomponents, inner_rank)))
                 bucket['B_sd'].append(torch.from_numpy(
-                    np.ascontiguousarray(B_by_element[:, :, :2]).reshape(B.shape[0], -1)
-                ))
-                bucket['B_t'].append(torch.from_numpy(
-                    np.ascontiguousarray(B_by_element[:, :, 2])
-                ))
+                    np.ascontiguousarray(source_B[:, :, :2]).reshape(inner_rank, 2*ncol)))
+                if include_tensile:
+                    bucket.setdefault('B_t', []).append(torch.from_numpy(
+                        np.ascontiguousarray(source_B[:, :, 2])))
             else:
-                key = (len(rows), len(cols))
-                bucket = dense_buckets.setdefault(
-                    key,
-                    {'M_sd': [], 'rows': [], 'cols': []}
-                )
-                # Dense blocks are currently stored as six component matrices.
-                # Assemble the three output components by the two nonzero source
-                # components. Dense blocks do not calculate tensile-source terms.
-                M_sd = np.zeros((3 * len(rows), 2 * len(cols)), dtype=np.float64)
-                component_positions = {
-                    'A1s': (0, 0), 'A2s': (1, 0), 'Bs': (2, 0),
-                    'A1d': (0, 1), 'A2d': (1, 1), 'Bd': (2, 1),
-                }
-                for name, (output_component, input_component) in component_positions.items():
-                    matrix = np.asarray(getattr(block, 'Mf_' + name), dtype=np.float64)
-                    if matrix.shape != key:
-                        raise ValueError(
-                            f"Dense block Mf_{name} has shape {matrix.shape}, expected {key}"
-                        )
-                    M_sd[output_component::3, input_component::2] = matrix
+                key = (nrow, ncol)
+                bucket = dense_buckets.setdefault(key, {'M_sd': [], 'rows': [], 'cols': []})
+                # Rows are interleaved traction components, columns strike/dip slip.
+                M_sd = np.empty((nrow*self.ncomponents, 2*ncol), dtype=np.float64)
+                for output_component, names in enumerate(
+                        (('A1s', 'A1d'), ('A2s', 'A2d'), ('Bs', 'Bd'))[:self.ncomponents]):
+                    for input_component, name in enumerate(names):
+                        matrix = np.asarray(getattr(block, 'Mf_' + name), dtype=np.float64)
+                        if matrix.shape != key:
+                            raise ValueError(f"Dense block Mf_{name} has shape {matrix.shape}, expected {key}")
+                        M_sd[output_component::self.ncomponents, input_component::2] = matrix
                 bucket['M_sd'].append(torch.from_numpy(M_sd))
 
-            bucket['rows'].append(torch.from_numpy(rows.copy()))
-            bucket['cols'].append(torch.from_numpy(cols.copy()))
+            bucket['rows'].append(torch.from_numpy(rows))
+            bucket['cols'].append(torch.from_numpy(cols))
 
-        self.aca_groups = []
-        for bucket in aca_buckets.values():
-            self.aca_groups.append({
-                'A': torch.stack(bucket['A']).to(self.device),
-                'B_sd': torch.stack(bucket['B_sd']).to(self.device),
-                'B_t': torch.stack(bucket['B_t']).to(self.device),
-                'rows': torch.stack(bucket['rows']).to(self.device),
-                'cols': torch.stack(bucket['cols']).to(self.device),
-            })
-
-        self.dense_groups = []
-        for bucket in dense_buckets.values():
-            self.dense_groups.append({
-                'M_sd': torch.stack(bucket['M_sd']).to(self.device),
-                'rows': torch.stack(bucket['rows']).to(self.device),
-                'cols': torch.stack(bucket['cols']).to(self.device),
-            })
-
+        components = torch.arange(self.ncomponents, device=self.device)
+        for buckets, name in ((aca_buckets, 'aca_groups'), (dense_buckets, 'dense_groups')):
+            groups = []
+            for bucket in buckets.values():
+                group = {key: torch.stack(values).to(self.device) for key, values in bucket.items()}
+                group['output_rows'] = self.ncomponents*group['rows'].unsqueeze(-1) + components
+                groups.append(group)
+            setattr(self, name, groups)
         self._grouped_hmatrix = True
         return self
 
@@ -171,81 +161,44 @@ class BatchedMatVecPreprocessor:
 
     @torch.no_grad()
     def hmatrix_matvec(self, X):
-        """Apply the complete H-matrix to one interleaved 3-component vector.
-
-        ``X`` may have shape ``(Ne, 3)`` or ``(3 * Ne,)`` and is ordered as
-        ``[strike, dip, tensile]`` for every source element.  The returned flat
-        vector is ordered as ``[strike, dip, normal]`` for every receiver.
-        """
-        if not getattr(self, '_grouped_hmatrix', False):
-            raise RuntimeError("transfer_hmatrix() must be called before hmatrix_matvec()")
-
-        vector = torch.as_tensor(X, dtype=torch.float64, device=self.device).reshape(-1)
-        if vector.numel() != 3 * self.Ne:
-            raise ValueError(
-                f"The interleaved input must contain {3 * self.Ne} entries, "
-                f"got {vector.numel()}"
-            )
-        vector_by_element = vector.reshape(self.Ne, 3)
-        output = torch.zeros(3 * self.Ne, dtype=torch.float64, device=self.device)
-        components = torch.arange(3, dtype=torch.long, device=self.device)
-
-        for group in self.aca_groups:
-            A, B_sd, B_t = group['A'], group['B_sd'], group['B_t']
-            selected = vector_by_element[group['cols']]
-            x_sd = selected[:, :, :2].reshape(B_sd.shape[0], -1, 1)
-            x_t = selected[:, :, 2].reshape(B_t.shape[0], -1, 1)
-            inner = torch.bmm(B_sd, x_sd) + torch.bmm(B_t, x_t)
-            values = torch.bmm(A, inner).squeeze(-1)
-            output_rows = 3 * group['rows'].unsqueeze(-1) + components
-            self._scatter_group_result(output, output_rows, values)
-
-        for group in self.dense_groups:
-            M_sd = group['M_sd']
-            x_sd = vector_by_element[group['cols'], :2].reshape(M_sd.shape[0], -1, 1)
-            values = torch.bmm(M_sd, x_sd).squeeze(-1)
-            output_rows = 3 * group['rows'].unsqueeze(-1) + components
-            self._scatter_group_result(output, output_rows, values)
-
-        return output
+        """Apply the operator to interleaved strike, dip, and tensile source slip."""
+        return self._apply_grouped_matvec(X, input_components=3, normal_only=False)
 
     @torch.no_grad()
-    def hmatrix_matvec_2d(self, X):
-        """Apply the H-matrix to strike/dip slip without a tensile component.
+    def hmatrix_matvec_2d(self, X, *, normal_only=False):
+        """Apply strike/dip slip. Optionally return only the normal traction."""
+        return self._apply_grouped_matvec(X, input_components=2, normal_only=normal_only)
 
-        ``X`` may have shape ``(Ne, 2)`` or ``(2 * Ne,)`` and is ordered as
-        ``[strike, dip]`` for every source element.  The returned flat vector
-        still contains ``[strike, dip, normal]`` traction for every receiver.
-
-        This path performs one smaller ACA multiplication and never allocates
-        or multiplies the identically-zero tensile input.
-        """
+    def _apply_grouped_matvec(self, X, input_components, normal_only):
         if not getattr(self, '_grouped_hmatrix', False):
-            raise RuntimeError("transfer_hmatrix() must be called before hmatrix_matvec_2d()")
-
-        vector = torch.as_tensor(X, dtype=torch.float64, device=self.device).reshape(-1)
-        if vector.numel() != 2 * self.Ne:
-            raise ValueError(
-                f"The strike/dip input must contain {2 * self.Ne} entries, "
-                f"got {vector.numel()}"
-            )
-        vector_by_element = vector.reshape(self.Ne, 2)
-        output = torch.zeros(3 * self.Ne, dtype=torch.float64, device=self.device)
-        components = torch.arange(3, dtype=torch.long, device=self.device)
+            raise RuntimeError("transfer_hmatrix() must be called before applying the H-matrix")
+        if input_components == 3 and not self.include_tensile:
+            raise ValueError("The H-matrix was prepared without tensile sources")
+        if normal_only and self.ncomponents != 3:
+            raise ValueError("The H-matrix was prepared without normal traction")
+        vector = torch.as_tensor(X, dtype=torch.float64, device=self.device)
+        if vector.numel() != input_components*self.nsources:
+            raise ValueError(f"Expected {input_components*self.nsources} interleaved source entries")
+        vector = vector.reshape(self.nsources, input_components)
+        output_components = 1 if normal_only else self.ncomponents
+        output = torch.zeros(output_components*self.nreceivers, dtype=torch.float64, device=self.device)
 
         for group in self.aca_groups:
-            A, B_sd = group['A'], group['B_sd']
-            x_sd = vector_by_element[group['cols']].reshape(B_sd.shape[0], -1, 1)
-            values = torch.bmm(A, torch.bmm(B_sd, x_sd)).squeeze(-1)
-            output_rows = 3 * group['rows'].unsqueeze(-1) + components
-            self._scatter_group_result(output, output_rows, values)
+            selected = vector[group['cols']]
+            x_sd = selected[:, :, :2].reshape(selected.shape[0], 2*selected.shape[1], 1)
+            inner = torch.bmm(group['B_sd'], x_sd)
+            if input_components == 3:
+                inner += torch.bmm(group['B_t'], selected[:, :, 2:3])
+            A = group['A'][:, 2::3] if normal_only else group['A']
+            rows = group['rows'] if normal_only else group['output_rows']
+            self._scatter_group_result(output, rows, torch.bmm(A, inner))
 
         for group in self.dense_groups:
-            M_sd = group['M_sd']
-            x_sd = vector_by_element[group['cols']].reshape(M_sd.shape[0], -1, 1)
-            values = torch.bmm(M_sd, x_sd).squeeze(-1)
-            output_rows = 3 * group['rows'].unsqueeze(-1) + components
-            self._scatter_group_result(output, output_rows, values)
+            selected = vector[group['cols'], :2]
+            x_sd = selected.reshape(selected.shape[0], 2*selected.shape[1], 1)
+            matrix = group['M_sd'][:, 2::3] if normal_only else group['M_sd']
+            rows = group['rows'] if normal_only else group['output_rows']
+            self._scatter_group_result(output, rows, torch.bmm(matrix, x_sd))
 
         return output
 
@@ -259,13 +212,15 @@ class BatchedMatVecPreprocessor:
             raise ValueError(f"Unknown H-matrix component {type!r}")
 
         vector = torch.as_tensor(X, dtype=torch.float64, device=self.device).reshape(-1)
-        if vector.numel() != self.Ne:
-            raise ValueError(f"Input vector must contain {self.Ne} entries, got {vector.numel()}")
+        if vector.numel() != self.nsources:
+            raise ValueError(f"Input vector must contain {self.nsources} entries, got {vector.numel()}")
 
         output_component, input_component = component_map[type]
-        strike_dip_input = torch.zeros((self.Ne, 2), dtype=torch.float64, device=self.device)
+        strike_dip_input = torch.zeros((self.nsources, 2), dtype=torch.float64, device=self.device)
         strike_dip_input[:, input_component] = vector
-        return self.hmatrix_matvec_2d(strike_dip_input)[output_component::3]
+        if output_component == 2:
+            return self.hmatrix_matvec_2d(strike_dip_input, normal_only=True)
+        return self.hmatrix_matvec_2d(strike_dip_input)[output_component::self.ncomponents]
     
     def transfer_hmatrix_(self,hamtrix_lst,Ne):
         return self._transfer_hmatrix_grouped(hamtrix_lst, Ne)
@@ -336,8 +291,8 @@ class BatchedMatVecPreprocessor:
 
 
     @torch.no_grad()
-    def transfer_hmatrix(self,hamtrix_lst,Ne):
-        return self._transfer_hmatrix_grouped(hamtrix_lst, Ne)
+    def transfer_hmatrix(self, hamtrix_lst, Ne, **options):
+        return self._transfer_hmatrix_grouped(hamtrix_lst, Ne, **options)
         
     
 

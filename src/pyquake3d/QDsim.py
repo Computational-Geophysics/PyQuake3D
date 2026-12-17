@@ -29,6 +29,10 @@ import gc  # Garbage collection
 import psutil
 
 
+RK_VELOCITY_ATOL = 1e-14  # m/s
+RK_VELOCITY_RTOL = 1e-4
+
+
 def find_boundary_edges_and_nodes(triangles,node_exclude=[]):
     from collections import defaultdict
     edge_count = defaultdict(int)
@@ -161,6 +165,10 @@ class QDsim:
         self.compute_time = 0.0
         self.comm_time = 0.0
         self.RK_time=0.0
+        self.mpi_velocity_reduce_time = 0.0
+        self.mpi_mvm_compute_time = 0.0
+        self.mpi_rate_reduce_time = 0.0
+        self.mpi_mvm_calls = 0
         self.indexTnnegtive=[]
         # get Parameter file name
         if last_backslash_index != -1:
@@ -385,136 +393,91 @@ class QDsim:
         traverse(block)
         return blocks_to_process
 
-    def deploy_Hmatrix(self,HMobj):
-        self.Lt_jud=HMobj.Lt_jud
-        if(HMobj.Lt_jud==False):
-            self.tree_block=HMobj.tree_block
-        else:
-            self.dims=HMobj.dims
-            # dimsq=int(sqrt(size))
-            # self.dims=[dimsq,dimsq]
-            periods = [False, False]
-            reorder = False
-            config.init_cart(self.dims,periods=periods, reorder=reorder)
-            self.cart_comm = config.get_cart()
-            self.row_comm = self.cart_comm.Sub(remain_dims=[False, True])
-            cart_rank = self.cart_comm.Get_rank()
-            row, col = self.cart_comm.Get_coords(cart_rank)
-            color = 0 if col == 0 else MPI.UNDEFINED # diag_comm color=0, others UNDEFINED
-            self.diag_comm = comm.Split(color, key=cart_rank)
-            # print(row, col,cart_rank)
-            # if(col==0):
-            #     print(row, col,cart_rank, self.diag_comm.Get_rank())
-            # #self.tree_block=HMobj.LTMtree_block_lst[cart_rank]
-            self.tree_block=HMobj.tree_block
-            self.root_block=HMobj.root_block
-            
-            self.LTMtree_block_lst = HMobj.LTMtree_block_lst
-            self.cart_coords=HMobj.cart_coords
-            LMblocks_to_process=self.collect_blocks(HMobj.root_block)
+    def deploy_Hmatrix(self, HMobj):
+        self.Lt_jud = HMobj.Lt_jud
+        self.tree_block = HMobj.tree_block
+        if not self.Lt_jud:
+            return
 
-            for i in range(len(LMblocks_to_process)):
-                rankrow=self.cart_coords[i,0]
-                rankcol=self.cart_coords[i,1]
-                if(row==rankrow):
-                    self.local_index=LMblocks_to_process[i].row_cluster
-                    break
+        self.dims = HMobj.dims
+        config.init_cart(self.dims, periods=[False, False], reorder=False)
+        self.cart_comm = config.get_cart()
+        self.row_comm = self.cart_comm.Sub(remain_dims=[False, True])
+        cart_rank = self.cart_comm.Get_rank()
+        row, col = self.cart_comm.Get_coords(cart_rank)
+        self.diag_comm = comm.Split(0 if col == 0 else MPI.UNDEFINED, key=cart_rank)
+        self.root_block = HMobj.root_block
+        self.LTMtree_block_lst = HMobj.LTMtree_block_lst
+        self.cart_coords = HMobj.cart_coords
 
-            #self.local_index=HMobj.root_block.row_cluster
-            #print('self.local_index',len(self.local_index))
-            #self.local_slipv_index=HMobj.root_block.col_cluster
-
-            # index_target_rank=[]
-            # Nd=self.dims[0]
-            # NI=len(self.root_block.row_index)
-            # LMblocks_to_process=self.collect_blocks(self.root_block)
-            # Coord=[]
-            #cart_rank=self.cart_comm.Get_rank()
-            # for i in range(len(LMblocks_to_process)):
-            #     rowI=round((LMblocks_to_process[i].row_index[-1]+1)/NI*Nd)-1
-            #     colI=round((LMblocks_to_process[i].col_index[-1]+1)/NI*Nd)-1
-            #     #Coord.append([rowI, colI])
-            #     #print(rowI,colI)
-            #     #if(rowI == 0 and colI == 0):
-            #     target_coords = [rowI, colI]
-            #     print(target_coords,cart_rank)
-                # target_rank = self.cart_comm.Get_cart_rank(target_coords)
-                # #index_target_rank.append(target_rank)
-
-                # if(cart_rank==target_rank):
-                #     self.local_index=LMblocks_to_process[i].row_cluster
-            #         self.local_slipv_index=LMblocks_to_process[i].col_cluster
-                
-            # #print(index_target_rank)
-            # self.LTMtree_block_lst = [HMobj.LTMtree_block_lst[i] for i in index_target_rank]
-
-            
-
-            # row, col = self.cart_comm.Get_coords(rank)
-            #if(row==col):
-            #np.save('local_index%d'%rank,self.local_index)
-            
-            # cart_comm = config.get_cart()
-            # row, col = cart_comm.Get_coords(rank)
-            # print(row,rank,self.local_index[:10])
-            # if(row==dimsq-col-1):
-                # print(row,col,rank,'!!!!!!!!!!!!')
-                # print(len(HMobj.root_block.row_cluster),len(HMobj.root_block.col_cluster))
-                #self.local_index=HMobj.root_block.row_cluster
-        #print(type(self.tree_block))
-        #self.HMCoord=HMobj.Coord
-
+        row_groups = {}
+        for block, (row_id, _) in zip(self.collect_blocks(self.root_block), self.cart_coords):
+            row_groups[int(row_id)] = np.asarray(block.row_cluster, dtype=np.intp)
+        self.local_index = row_groups[row]
+        self._ltm_element_row = np.empty(len(self.xg), dtype=np.intp)
+        for row_id, indices in row_groups.items():
+            self._ltm_element_row[indices] = row_id
 
     def writestate(self, msg: str):
         # For subsequent writes, use append mode
         with open(self.filepath, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
 
-    def start_LMT(self):
-        start_time = MPI.Wtime()
-        totaloutputsteps=int(self.Para0['totaloutputsteps']) #total time steps
-        #file = open(self.state_file, "a", encoding="utf-8")
-        SLIPV=[]
-        Tt=[]
-        self.init_mpi_local_variables()
-        # #print(rank)
-        for i in range(totaloutputsteps):
-        #for i in range(0):
-            self.step=i
-            if(i==0):#inital step length
-                dttry=self.htry
-            else:
-                dttry=dtnext
-            #dttry,dtnext=self.simu_forward_mpi_(dttry) #Forward modeling
-            
-            dttry,dtnext=self.simu_forward_mpi_LTM(dttry)
-            if(rank==0):
-                year=self.time/3600/24/365
-                #if(i%10==0):
-                print('iteration:',i, flush=True)
-                print('dt:',dttry,' max_vel:',np.max(np.abs(self.slipv)),' min_vel:',np.min(np.abs(self.slipv)),' Porepressure max:',np.max(self.P),' Porepressure min:',np.min(self.P),' dpdt_max:',np.max((self.dPdt0)),' dpdt_min:',np.min((self.dPdt0)),' Seconds:',self.time,'  Days:',self.time/3600/24,
-                'year',year, flush=True)
+    def _prepare_surface_output(self):
+        self._surface_series = None
+        self._elastic_surface = None
+        if rank == 0 and self.Para0.get('output_surface_displacement', False):
+            self._surface_initial_slip = np.column_stack((self.slip1, self.slip2))
 
-                if(self.Para0['outputvtu']==True):
-                    outsteps=int(self.Para0['outsteps'])
-                    directory='out_vtu'
-                    if not os.path.exists(directory):
-                        os.mkdir(directory)
-                    #output slipv and Tt
-                    if(i%outsteps==0):
-                        #print('!!!!!!!!!!!!!!!!!!!!!!!!!')
-                        fname=directory+'/step'+str(i)+'.vtu'
-                        self.writeVTU(fname)
-        
-        end_time = MPI.Wtime()
+    def _surface_output_fields(self, displacement, velocity):
+        from pyquake3d.surface_output import ElasticSurface
 
+        if self._elastic_surface is None:
+            self._elastic_surface = ElasticSurface(
+                self.nodelst[self.elelst-1], self.eleVec, self.lambda_, self.mu, self.halfspace_jud,
+                self.Para0.get('output_surface_spacing_km', 4.) * 1000.,
+                self.Para0.get('output_surface_padding_km', 40.) * 1000.,
+            )
+        surface = self._elastic_surface
+        fields = {}
+        if displacement:
+            actual_slip = np.column_stack((self.slip1, self.slip2)) - self._surface_initial_slip
+            fields['displacement'] = (surface.response(actual_slip), None)
+        if velocity:
+            actual_rate = np.column_stack((self.slipv1, self.slipv2))
+            fields['velocity'] = (surface.response(actual_rate), None)
+        return surface.east, surface.north, fields
+
+    def _surface_output_due(self, step):
+        displacement = self.Para0.get('output_surface_displacement', False)
+        velocity = self.Para0.get('output_surface_velocity', False)
+        return (displacement or velocity) and step % int(self.Para0['outsteps']) == 0
+
+    def _output_surface_at_step(self, step):
+        if self._surface_output_due(step):
+            self._write_surface_output(step)
+
+    def _write_surface_output(self, step):
+        displacement = self.Para0.get('output_surface_displacement', False)
+        velocity = self.Para0.get('output_surface_velocity', False)
+        error = None
         if rank == 0:
-            
-            print(f"Program run time: {end_time - start_time:.6f} sec")
-            timetake=end_time - start_time
-            # file.write('Program end time: %s\n'%str(datetime.now()))
-            # file.write("Time taken: %.2f seconds\n"%timetake)
-            # file.close()
+            try:
+                from pyquake3d.surface_output import SurfaceSeries
+
+                east, north, fields = self._surface_output_fields(displacement, velocity)
+                if self._surface_series is None:
+                    self._surface_series = SurfaceSeries(os.path.join(self.mpioutdirectory, 'out_surface'),
+                                                         east, north)
+                self._surface_series.write(step, self.time, fields)
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'
+        error = comm.bcast(error, root=0)
+        if error:
+            raise RuntimeError('Surface output: ' + error)
+
+    def start_LMT(self):
+        return QDsim.start(self)
 
     def countblock(self):
         s=0
@@ -527,28 +490,28 @@ class QDsim:
         self.IfFTC=self.Para0.get('If FTC', False)
         # FTC RK error tolerances
         self.ftc_rtol = 1.0e-4
-        self.ftc_atol = 1.0e-8    #changed Absolute error tolerance for FTC integration.
+        self.ftc_atol = 1.0e-8
         
-        if self.IfFTC:   #changed Initialize and validate FTC weakening and healing parameters.
+        if self.IfFTC:
             if not self.Ifthermal:
                 raise ValueError(
                     'FTC requires "If thermal: True" '
-                    'because T_core is needed.'
+                    'because Tcore is needed.'
                 )
 
             self.ftc_dmu_max = self.Para0['FTC maximum weakening']
             self.ftc_Vw = self.Para0['FTC weakening velocity']
             self.ftc_L = self.Para0['FTC characteristic distance']
 
-            # # Low-velocity k_ref / Q_app / T_ref
-            self.ftc_k_ref_low = self.Para0['FTC k_ref low velocity']
-            self.ftc_Q_app_low = self.Para0['FTC Q_app low velocity']
-            self.ftc_T_ref_low_C = self.Para0['FTC T_ref low velocity']
+            # Low-velocity KQT
+            self.ftc_k_low = self.Para0['FTC healing rate low velocity']
+            self.ftc_Q_low = self.Para0['FTC activation energy low velocity']
+            self.ftc_Tref_low_C = self.Para0['FTC reference temperature low velocity']
 
-            # High-velocity k_ref / Q_app / T_ref
-            self.ftc_k_ref_high = self.Para0['FTC k_ref high velocity']
-            self.ftc_Q_app_high = self.Para0['FTC Q_app high velocity']
-            self.ftc_T_ref_high_C = self.Para0['FTC T_ref high velocity']
+            # High-velocity KQT
+            self.ftc_k_high = self.Para0['FTC healing rate high velocity']
+            self.ftc_Q_high = self.Para0['FTC activation energy high velocity']
+            self.ftc_Tref_high_C = self.Para0['FTC reference temperature high velocity']
 
             self.ftc_Vtransition = self.Para0['FTC KQT transition velocity']
 
@@ -562,11 +525,11 @@ class QDsim:
                 value = getattr(self, name)
                 if not np.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be positive and finite.')
-            for name in ('ftc_dmu_max', 'ftc_k_ref_low', 'ftc_k_ref_high', 'ftc_Q_app_low', 'ftc_Q_app_high', 'ftc_target'):
+            for name in ('ftc_dmu_max', 'ftc_k_low', 'ftc_k_high', 'ftc_Q_low', 'ftc_Q_high', 'ftc_target'):
                 value = getattr(self, name)
                 if not np.isfinite(value) or value < 0:
                     raise ValueError(f'{name} must be nonnegative and finite.')
-            for name in ('ftc_T_ref_low_C', 'ftc_T_ref_high_C'):
+            for name in ('ftc_Tref_low_C', 'ftc_Tref_high_C'):
                 value = getattr(self, name)
                 if not np.isfinite(value) or value <= -273.15:
                     raise ValueError(f'{name} must be above absolute zero.')
@@ -579,6 +542,7 @@ class QDsim:
         Tt=[]
         #self.Init_mpi_local_variables()
         self.init_mpi_local_variables()
+        self._prepare_surface_output()
         self.monitor_total_memory(comm, prefix=f"Init:")
         file.write('iteration time_step(s) maximum_slip1_rate(m/s) maximum_slip2_rate(m/s) time(s) time(d)\n')
         for i in range(totaloutputsteps):
@@ -593,9 +557,10 @@ class QDsim:
                 dttry,dtnext=self.simu_forward_mpi_(dttry)
             else:
                 dttry,dtnext=self.simu_forward_mpi_LTM(dttry)
+            self._output_surface_at_step(i)
             #sim0.simu_forward(dttry)
             if(rank==0):
-                year=self.time/3600/24/365
+                year=self.time/(365.25*86400)
                 #if(i%10==0):
                 print('iteration:',i, flush=True)
                 print('dt:',dttry,' max_vel:',np.max(np.abs(self.slipv)),' min_vel:',np.min(np.abs(self.slipv)),' Porepressure max:',np.max(self.P),' Porepressure min:',np.min(self.P),' dpdt_max:',np.max((self.dPdt0)),' dpdt_min:',np.min((self.dPdt0)),' Seconds:',self.time,'  Days:',self.time/3600/24,
@@ -648,8 +613,25 @@ class QDsim:
                    
 
         end_time = MPI.Wtime()
+        profile = np.array([
+            end_time - start_time,
+            self.mpi_mvm_compute_time,
+            self.mpi_velocity_reduce_time,
+            self.mpi_rate_reduce_time,
+            float(self.mpi_mvm_calls),
+        ], dtype=np.float64)
+        profiles = comm.gather(profile, root=0)
         #print(f"rank {rank} computation time: {self.compute_time:.6f} sec")
         if rank == 0:
+            profiles = np.asarray(profiles)
+            names = ('program', 'rk_mvm_compute', 'velocity_allreduce',
+                     'rate_allreduce', 'rk_mvm_calls')
+            for column, name in enumerate(names):
+                values = profiles[:, column]
+                mean = values.mean()
+                print(f"MPI_PROFILE {name} min={values.min():.6f} "
+                      f"mean={mean:.6f} max={values.max():.6f} "
+                      f"max_over_mean={values.max()/mean if mean else 1.0:.6f}")
             print(f"Program run time: {end_time - start_time:.6f} sec")
             print(f"communication time: {self.comm_time:.6f} sec")
             print(f"Matrix product computation time: {self.compute_time:.6f} sec")
@@ -765,92 +747,35 @@ class QDsim:
 
     
 
-    def split_blocks_equally(self,blocks_to_process_row, n_splits):
-        """
-        Split the blocks_to_process_row into n_splits parts, making the total length of row_cluster
-        in each part as balanced as possible.
-        
-        Parameters:
-        - blocks_to_process_row: list of objects, each object has a row_cluster attribute (list)
-        - n_splits: int, the number of splits (>0, and <= len(blocks_to_process_row))
-        
-        Returns:
-        - list of lists: the split sub-lists, preserving the original order
-        """
-        if n_splits <= 0 or n_splits > len(blocks_to_process_row):
-            raise ValueError("n_splits must be between 1 and len(blocks_to_process_row)")
-        
-        # Calculate the weight for each block (length of row_cluster)
-        weights = np.array([1.0+log10(len(block.row_cluster)*len(block.col_cluster)) for block in blocks_to_process_row])
-        #weights = np.array([1.0 for block in blocks_to_process_row])
-        #weights = np.array([1.0+exp(-(len(block.row_cluster)*len(block.col_cluster))*0.01) for block in blocks_to_process_row])
-        
-        if len(weights) == 0:
-            return [[] for _ in range(n_splits)]
-        
-        # Compute cumulative weights
-        cum_weights = np.cumsum(weights)
-        total_weight = cum_weights[-1]
-        
-        # Ideal cut points (cumulative weight targets)
-        ideal_cuts = np.array([i * total_weight / n_splits for i in range(1, n_splits)])
-        
-        # Find the closest actual index for each ideal cut point (using binary search-like minimization)
-        splits = [0]  # Starting point
-        for ideal in ideal_cuts:
-            # Find the index in cum_weights closest to the ideal
-            idx = np.argmin(np.abs(cum_weights - ideal))
-            splits.append(idx + 1)  # +1 because the next segment starts after the cut
-        
-        splits.append(len(blocks_to_process_row))  # End point
-        
-        # Generate sub-lists
-        sub_lists = []
-        for i in range(n_splits):
-            start, end = splits[i], splits[i+1]
-            sub_lists.append(blocks_to_process_row[start:end])
-        
-        # Verification: Print total weights for each split (optional, for debugging)
-        sub_weights = [sum(pow(len(b.row_cluster)*len(b.col_cluster),0.1) for b in sub) for sub in sub_lists]
-        print(f"Split weights: {sub_weights} (total: {sum(sub_weights)}, ideal per split: {total_weight / n_splits:.2f})")
-        
-        return sub_lists
-    
-    
-    def parallel_LTMblock_assign(self, blocks_to_process):
-        rank = self.cart_comm.Get_rank()
-        #size = self.cart_comm.Get_size()
-        target_coords = self.cart_comm.Get_coords(rank)
-        blocks_to_process_row = [[ ] for _ in range(self.dims[0])]
-        blocks_to_process_row_all=[]
-        if(rank==0):
-            for i in range(len(blocks_to_process)):
-                Irow=blocks_to_process[i].rank_row
-                blocks_to_process_row[Irow].append(blocks_to_process[i])
-                #for j in range()
-            n_splits=self.dims[1]
-            
-            for i in range(len(blocks_to_process_row)):
-                sub_lists=self.split_blocks_equally(blocks_to_process_row[i], n_splits)
-                #print('sub_lists',[len(blocks) for blocks in sub_lists])
-                blocks_to_process_row_all.append(sub_lists)
+    def split_blocks_equally(self, blocks_to_process_row, n_splits):
+        """Keep blocks in order and balance estimated dense/ACA matvec work."""
+        weights = []
+        for block in blocks_to_process_row:
+            nr, nc = len(block.row_cluster), len(block.col_cluster)
+            if getattr(block, 'judaca', False):
+                weights.append(block.A.shape[1] * (3*nr + 2*nc))
+            else:
+                weights.append(6*nr*nc)
+        cumulative = np.r_[0, np.cumsum(weights)]
+        targets = np.linspace(0, cumulative[-1], n_splits + 1)
+        right = np.searchsorted(cumulative, targets[1:-1], side='left')
+        left = np.maximum(0, right - 1)
+        cuts = np.r_[0, np.where(targets[1:-1]-cumulative[left] <= cumulative[right]-targets[1:-1],
+                                 left, right), len(weights)]
+        return [blocks_to_process_row[a:b] for a, b in zip(cuts[:-1], cuts[1:])]
 
-        local_blocks=self.tree_block.parallel_block_scatter_send_(blocks_to_process_row_all,self.dims[0],self.dims[1], plotHmatrix=self.hmatrix_mpi_plot)
-        #print('self.local_blocks:',rank,len(self.local_blocks),self.local_blocks[0])
-        local_slipv_index=[]
-        #local_index=[]
-        for i in range(len(local_blocks)):
-            index_cols=local_blocks[i].col_cluster
-            #index_rows=local_blocks[i].row_cluster
-            local_slipv_index.append(index_cols)
-            #local_index.append(index_rows)
-        flattened_indices = np.concatenate(local_slipv_index)
-        self.local_slipv_index = np.sort(np.unique(flattened_indices))
-        #flattened_indices = np.concatenate(local_index)
-        #self.local_index = np.sort(np.unique(flattened_indices))
-        
-        #if(target_coords[1]==0):
-        #    print(len(self.local_index),len(self.local_slipv_index),rank)
+    def parallel_LTMblock_assign(self, blocks_to_process):
+        chunks = []
+        if self.cart_comm.Get_rank() == 0:
+            rows = [[] for _ in range(self.dims[0])]
+            for block in blocks_to_process:
+                rows[self._ltm_element_row[block.row_cluster[0]]].append(block)
+            chunks = [self.split_blocks_equally(blocks, self.dims[1]) for blocks in rows]
+
+        local_blocks = self.tree_block.parallel_block_scatter_send_(
+            chunks, *self.dims, plotHmatrix=self.hmatrix_mpi_plot)
+        self.local_slipv_index = (np.unique(np.concatenate([block.col_cluster for block in local_blocks]))
+                                  if local_blocks else np.empty(0, dtype=np.intp))
         return local_blocks
 
     def get_LMTblocks(self):
@@ -870,6 +795,12 @@ class QDsim:
         if(rank==0):
             #Determine whether Hmatrix has been calculated. If it has been calculated, read it directly
             jud_coredir,blocks_to_process=self.get_block_core()
+            if self.Lt_jud and jud_coredir:
+                # Older caches may have stale row labels, or blocks spanning the new row partition.
+                jud_coredir = bool(blocks_to_process) and all(
+                    np.all(self._ltm_element_row[block.row_cluster] ==
+                           self._ltm_element_row[block.row_cluster[0]])
+                    for block in blocks_to_process)
             print('jud_coredir',jud_coredir) #if saved corefunc
             if(jud_coredir==False):
                 print('Start to calculate Hmatrix...')
@@ -928,9 +859,13 @@ class QDsim:
         #if(self.Ifdila==True):
         #print('parallel_cells_scatter_send')
         
-        if(self.Lt_jud==False):
-            self.local_index=self.parallel_cells_scatter_send(len(self.eleVec),nsize=size)
-            #print(rank,self.local_index)
+        if not self.Lt_jud:
+            self.local_index = self.parallel_cells_scatter_send(len(self.eleVec), nsize=size)
+        else:
+            # Workers own their blocks after distribution; release the master's full cache.
+            self.tree_block.blocks_to_process = []
+            self.blocks_to_process = []
+            self.__dict__.pop('_ltm_packet', None)
 
 
     def get_rotation1(self,x1):
@@ -1189,7 +1124,6 @@ class QDsim:
             self.yp=np.logspace(start=log(scaleC*c), stop=log(ymax), num=num, base=np.e)-scaleC*c
             self.zp=np.log(c+self.yp)
             self.Tempearr=np.ones([N,num])*self.T0
-            self.T0arr = np.full(N, self.T0, dtype=np.float64) #changed
             self.Tmatrix=np.zeros([num,num])
             self.dTdtmatrix=np.zeros([N,num])
             self.Calc_Tmatrix()
@@ -1201,8 +1135,8 @@ class QDsim:
             # self.c=self.Para0['Heat capacity']
             # self.T0=self.Para0['Initial temperature']
         
-        if(self.IfFTC==True):   #changed Initialize the FTC weakening velocity for each fault element.
-            self.ftc_Vw = np.full(N,self.ftc_Vw,dtype=np.float64)  #changed
+        if(self.IfFTC==True):
+            self.ftc_Vw = np.full(N,self.ftc_Vw,dtype=np.float64)
             
         traction=[]
         #print('trac_nor',trac_nor)
@@ -1563,14 +1497,6 @@ class QDsim:
             print('No external Initial porepressure and shear zone width data!')
         #     return
 
-        if self.Ifthermal and values.shape[1] >= 14: #changed
-            initial_temperature = values[:Ncell, 13].copy() #changed
-            if len(initial_temperature) != Ncell or not np.all(np.isfinite(initial_temperature)): #changed
-                raise ValueError('Column 14 must contain one finite initial temperature per cell.') #changed
-            self.T0arr = initial_temperature #changed
-            self.Tempe = self.T0arr.copy() #changed
-            self.Tempearr[:] = self.T0arr[:, None] #changed
-
         #slipv1=1e-9
         #self.Tt=self.Tno*self.a*np.arcsinh(self.slipv/(2.0*self.V0)*np.exp((self.f0+self.b*np.log(self.V0/self.Vpl_con))/self.a))
         #self.Tt=np.sqrt(self.Tt1o*self.Tt1o+self.Tt2o*self.Tt2o)
@@ -1627,164 +1553,247 @@ class QDsim:
             dsigmadt = np.zeros(len(u1), dtype=np.float64)
         return np.array([dsigmadt, AdotV1, AdotV2])
 
+    def _extra_traction_rate(self):
+        """Optional global [normal, shear1, shear2] rate in Pa/s; tension positive."""
+        return None
+
     def _rk_comm(self):
         return self.diag_comm if self.Lt_jud else comm
 
-    def _limit_dc_timestep(self, h): #changed
-        idx = self.local_index #changed
-        mpi_comm = self._rk_comm() #changed
-        vmax = mpi_comm.allreduce(float(np.max(np.abs(self.slipv[idx]), initial=0.0)), op=MPI.MAX) #changed
-        dc_min = mpi_comm.allreduce(float(np.min(self.dc[idx], initial=np.inf)), op=MPI.MIN) #changed
-        return min(float(h), 0.5*dc_min/max(vmax, 1e-80)) #changed
+    def _sum_allreduce_array(self, values):
+        """Numeric array Allreduce without Python-object pickling."""
+        send = np.ascontiguousarray(values, dtype=np.float64)
+        receive = np.empty_like(send)
+        self._rk_comm().Allreduce(send, receive, op=MPI.SUM)
+        return receive
 
-    def _update_stage_elastic_mpi(self, slipv):
-        velocity = np.zeros(len(self.slipv), dtype=np.float64)
-        velocity[self.local_index] = slipv
-        velocity = self._rk_comm().allreduce(velocity, op=MPI.SUM)
-        u1 = velocity * np.cos(self.rake) - self.slipvC * np.cos(self.rake0)
-        u2 = velocity * np.sin(self.rake) - self.slipvC * np.sin(self.rake0)
-        rates = self._rk_comm().allreduce(self._stage_elastic_rates_local(u1, u2), op=MPI.SUM)
-        self.dsigmadt = rates[0] + self.normal_loading
+    def _accepted_normal_product(self, u1, u2):
+        return self._stage_elastic_rates_local(u1, u2)[0]
+
+    def _ltm_local_product(self, u1, u2, components):
+        return np.asarray(self.tree_block.blocks_process_MVM(
+            u1, u2, self.local_blocks, row_indices=self._ltm_block_rows,
+            row_count=len(self.local_index), components=components))
+
+    def _ltm_reduce_product(self, normal_only):
+        started = MPI.Wtime()
+        u1, u2 = self._ltm_packet[4:].reshape(2, -1)
+        components = (2,) if normal_only else ((0, 1) if self.fix_Tn else (2, 0, 1))
+        partial = self._ltm_local_product(u1, u2, components)
+        after_mvm = MPI.Wtime()
+        result = np.empty_like(partial) if self.row_comm.Get_rank() == 0 else None
+        self.row_comm.Reduce(partial, result, op=MPI.SUM, root=0)
+        self.mpi_mvm_compute_time += after_mvm - started
+        self.compute_time += after_mvm - started
+        self.mpi_rate_reduce_time += MPI.Wtime() - after_mvm
+        self.mpi_mvm_calls += 1
+        return result
+
+    def _ltm_product(self, u1, u2, *, normal_only=False):
+        # A single numeric message carries the operation and two source vectors.
+        packet = self._ltm_packet
+        packet[0] = 2 if normal_only else 1
+        packet[4:].reshape(2, -1)[:] = u1, u2
+        started = MPI.Wtime()
+        self.row_comm.Bcast(packet, root=0)
+        self.mpi_velocity_reduce_time += MPI.Wtime() - started
+        return self._ltm_reduce_product(normal_only)
+
+    def _update_stage_elastic_mpi(self, local_velocity):
+        velocity = np.zeros((2, len(self.slipv)), dtype=np.float64)
+        velocity[:, self.local_index] = local_velocity
+        started = MPI.Wtime()
+        velocity = self._sum_allreduce_array(velocity)
+        after_velocity = MPI.Wtime()
+        u1 = velocity[0] - self.slipvC * np.cos(self.rake0)
+        u2 = velocity[1] - self.slipvC * np.sin(self.rake0)
+        if hasattr(self, '_ltm_packet'):
+            self.mpi_velocity_reduce_time += after_velocity - started
+            rates = self._ltm_product(u1, u2)
+            if self.fix_Tn:
+                rates = np.vstack((np.zeros(len(self.local_index)), rates))
+            field_indices = self.local_index
+        else:
+            local_rates = self._stage_elastic_rates_local(u1, u2)
+            after_mvm = MPI.Wtime()
+            rates = self._sum_allreduce_array(local_rates)
+            self.mpi_velocity_reduce_time += after_velocity - started
+            self.mpi_mvm_compute_time += after_mvm - after_velocity
+            self.mpi_rate_reduce_time += MPI.Wtime() - after_mvm
+            self.mpi_mvm_calls += 1
+            field_indices = slice(None)
+        extra = self._extra_traction_rate()
+        if extra is not None:
+            rates += extra[:, field_indices]  # Apply once, after matrix reduction.
+        # Kernels/loading use tension-positive stress; RK Tno is compression-positive.
+        self.dsigmadt = -(rates[0] + self.normal_loading[field_indices])
         self.AdotV1, self.AdotV2 = rates[1], rates[2]
+        local = slice(None) if hasattr(self, '_ltm_packet') else self.local_index
+        return self.dsigmadt[local], self.AdotV1[local], self.AdotV2[local]
+
+    def _project_effective_normal_rate(self, Tno, normal_rate):
+        """Apply a one-sided lower bound to effective normal stress.
+
+        ``Tno`` is compression-positive and stored in MPa, while pore pressure
+        and the supplied rates use Pa and Pa/s.  At the lower bound, only a rate
+        that would further reduce effective compression is suppressed.  A rate
+        that increases compression is left unchanged, so contact can recover
+        naturally after reaching the bound.
+        """
+        idx = self.local_index
+        floor_pa = 0.1e6
+        pore_pressure = self.P[idx]
+        pore_pressure_rate = self.dPdt0[idx]
+        effective_normal = Tno * 1e6 - pore_pressure
+        effective_rate = normal_rate - pore_pressure_rate
+        unloading_at_floor = ((effective_normal <= floor_pa) &
+                              (effective_rate < 0.0))
+
+        # Keep effective stress fixed at the floor.  When pore pressure varies,
+        # matching its rate is required; setting total normal rate to zero would
+        # still let the effective stress cross the bound.
+        projected_rate = np.where(
+            unloading_at_floor, pore_pressure_rate, normal_rate)
+        return np.maximum(effective_normal, floor_pa), projected_rate
 
     def update_ftc(self,slipv,state,ftc):
-        #if self.IfFTC:  #changed Separate high-velocity weakening from low-velocity healing; allowing both during sustained high-velocity sliding can cause competing effects.
-        # Early in sliding, high velocity rapidly reduces friction and raises temperature. If healing is also active at high velocity, it can quickly offset the friction reduction caused by weakening.
+        # Select distinct healing parameters for slow and fast slip.
+
         Vsafe = np.maximum(slipv, np.finfo(np.float64).tiny,)
         # Target coseismic weakening
-        Vw_local = self.ftc_Vw[self.local_index]  #changed
+        Vw_local = self.ftc_Vw[self.local_index]
         delta_mu_w = (self.ftc_dmu_max * np.maximum(1.0 - Vw_local / Vsafe, 0.0))
-        
-        """
+
         # Hard KQT switch
         high_velocity = (slipv >= self.ftc_Vtransition)
 
-        k_ref_eff = np.where(high_velocity, self.ftc_k_ref_high, self.ftc_k_ref_low)
-        Q_app_eff = np.where(high_velocity, self.ftc_Q_app_high, self.ftc_Q_app_low)
-        T_ref_eff_C = np.where(high_velocity, self.ftc_T_ref_high_C, self.ftc_T_ref_low_C)
+        k_eff = np.where(high_velocity, self.ftc_k_high, self.ftc_k_low)
+
+        Q_eff = np.where(high_velocity, self.ftc_Q_high, self.ftc_Q_low)
+
+        Tref_eff_C = np.where(high_velocity, self.ftc_Tref_high_C, self.ftc_Tref_low_C)
 
         # Convert both temperatures to Kelvin here
-        T_ref_eff_K = T_ref_eff_C + 273.15
-        T_core_K = (self.Tempe[self.local_index] + 273.15)
+        Tref_eff_K = Tref_eff_C + 273.15
+        Tcore_K = (self.Tempe[self.local_index] + 273.15)
 
-        T_ref_eff_K = np.maximum(T_ref_eff_K, 1.0)
-        T_core_K = np.maximum(T_core_K, 1.0)
+        Tref_eff_K = np.maximum(Tref_eff_K, 1.0)
+        Tcore_K = np.maximum(Tcore_K, 1.0)
 
-        reaction_rate = (k_ref_eff * np.exp((Q_app_eff / self.Rgas) * (1.0 / T_ref_eff_K - 1.0 / T_core_K)))
-        """
-        #changed Smooth KQT switch over 0.8–1.25 times the transition velocity
-        V_lo = 0.8 * self.ftc_Vtransition  #changed
-        V_hi = 1.25 * self.ftc_Vtransition  #changed
-        log_width = np.log(V_hi / V_lo)  #changed
-        x = np.clip((np.log(Vsafe) - np.log(V_lo)) / log_width, 0.0, 1.0)  #changed
+        reaction_rate = (k_eff * np.exp((Q_eff / self.Rgas) * (1.0 / Tref_eff_K - 1.0 / Tcore_K)))
 
-        #changed Quintic smoothstep satisfying s(0)=0, s(1)=1, with zero first
-        #changed and second derivatives at both endpoints for smooth joining
-        #changed to the constant weights outside the transition interval.
-        #changed These six conditions yield s(x)=10x^3-15x^4+6x^5, which increases
-        #changed monotonically from 0 to 1 and replaces the abrupt healing switch.
-        s = x**3 * (10.0 - 15.0*x + 6.0*x**2)  #changed
-        w_low = 1.0 - s  #changed
-
-        #changed Compute each branch's Arrhenius rate before blending
-        T_core_K = self.Tempe[self.local_index] + 273.15  #changed
-        T_ref_low_K = self.ftc_T_ref_low_C + 273.15  #changed
-        T_ref_high_K = self.ftc_T_ref_high_C + 273.15  #changed
-        exponent_low = (self.ftc_Q_app_low / self.Rgas) * (1.0 / T_ref_low_K - 1.0 / T_core_K)  #changed
-        exponent_high = (self.ftc_Q_app_high / self.Rgas) * (1.0 / T_ref_high_K - 1.0 / T_core_K)  #changed
-        rate_low = self.ftc_k_ref_low * np.exp(exponent_low)  #changed
-        rate_high = self.ftc_k_ref_high * np.exp(exponent_high)  #changed
-        reaction_rate = w_low * rate_low + (1.0 - w_low) * rate_high  #changed
-        
         # Equivalent to:
         # V/L*(Delta_mu_w-ftc)
         # - reaction_rate*(ftc-c)
         dftcdt = (slipv / self.ftc_L * (delta_mu_w - ftc) + reaction_rate * (self.ftc_target - ftc))
 
         # state = f0 + b*psi psi_eff = state - ftc
-        psi_eff = state - ftc #changed The effective state is state minus FTC; when FTC is zero, it reduces to the original state.
+        psi_eff = state - ftc
 
         return dftcdt, psi_eff
 
-    # One speed magnitude; the rake stays fixed within an attempted RK step.
-    def derivative_(self, Tno, slipv, state, ftc=None):
-        self._update_stage_elastic_mpi(slipv)
+    def _traction_velocity(self, Tno, traction, state, ftc):
+        """Solve isotropic friction and radiation damping for the signed velocity vector."""
         idx = self.local_index
-        a, b, dc, f0 = self.a[idx], self.b[idx], self.dc[idx], self.f0[idx]
+        a = self.a[idx]
+        strength = a * np.maximum(Tno*1e6-self.P[idx], 0.1e6)
+        damping = self.mu/(2.0*self.Cs)
+        magnitude = np.hypot(*traction)
+        target = magnitude*1e6
+        psi = state-ftc if self.IfFTC else state
+        log_scale = np.log(2.0*self.V0) + np.clip(-psi/a, -700, 700)
+        scale = np.exp(log_scale)
 
-        if self.IfFTC:  #changed Apply FTC weakening and healing corrections to the effective state.
-            if ftc is None:
-                ftc = self.ftc_local
-            dftcdt, psi_eff=self.update_ftc(slipv,state,ftc)
-        else:
-            dftcdt = np.zeros_like(state)
-            psi_eff = state  
+        # In q = asinh(V/scale), the force balance is increasing and convex.
+        # Friction alone and damping alone each give an upper bound on q.
+        with np.errstate(divide='ignore'):
+            damping_bound = np.logaddexp(0., np.log(2.0*target/damping)-log_scale)
+        q = np.minimum(target/strength, damping_bound)
+        for _ in range(48):
+            speed = -0.5*np.exp(log_scale+q)*np.expm1(-2.0*q)
+            residual = strength*q + damping*speed - target
+            change = residual/(strength + damping*np.hypot(scale,speed))
+            q = np.maximum(q-change, 0.)
+            if np.all(np.abs(change)<=1e-13*np.maximum(q,1.)):
+                break
+        speed = -0.5*np.exp(log_scale+q)*np.expm1(-2.0*q)
+        direction = np.divide(traction,magnitude,out=np.zeros_like(traction),where=magnitude>0.)
+        return direction*speed
 
-        effective_normal = Tno * 1e6 - self.P[idx]
-        dnormaldt = self.dsigmadt[idx] - self.dPdt0[idx]
-        # Invert the scalar regularized friction law (tractions here are Pa).
-        #psi = state - ftc if self.IfFTC else state
-        psi=psi_eff
-        scale = 2.0 * self.V0 * np.exp(np.clip(-psi / a, -700, 700))
-        q = np.arcsinh(slipv / scale)
-        tau = a * effective_normal * q
-        dVdtau = np.hypot(scale, slipv) / (a * effective_normal)
-        dVdsigma = -dVdtau * tau / effective_normal
-        dVdstate = -slipv / a
-        dstatedt = b / dc * (self.V0 * np.exp(np.clip((f0-state)/b, -700, 700)) - slipv)
-        rake = self.rake[idx]
-        elastic_rate = self.AdotV1[idx]*np.cos(rake) + self.AdotV2[idx]*np.sin(rake)
-        eta = self.mu / (2.0*self.Cs)
-        dpsidt = dstatedt - dftcdt
-        dtaudt = (elastic_rate + self.shear_loading[idx] - eta*(dVdsigma*dnormaldt + dVdstate*dpsidt)) / (1.0 + eta*dVdtau)
-        dVdt = dVdtau*dtaudt + dVdsigma*dnormaldt + dVdstate*dpsidt
-        return dstatedt, self.dsigmadt[idx]*1e-6, dVdt,dftcdt
+    def derivative_(self, values):
+        Tno, _, _, state, ftc = values
+        traction = values[1:3]  # Total shear traction before radiation damping, MPa.
+        velocity = self._traction_velocity(Tno,traction,state,ftc)
+        slipv = np.hypot(*velocity)
+        normal_rate, shear1, shear2 = self._update_stage_elastic_mpi(velocity)
+        idx = self.local_index
+        b, dc, f0 = self.b[idx], self.dc[idx], self.f0[idx]
+        normal_rate = self._project_effective_normal_rate(Tno, normal_rate)[1]
+        dstatedt = b/dc*(self.V0*np.exp(np.clip((f0-state)/b,-700,700))-slipv)
+        dftcdt = self.update_ftc(slipv,state,ftc)[0] if self.IfFTC else np.zeros_like(state)
+        # The prescribed scalar loading keeps its direction from the start of the step.
+        angle = self.rake[idx]
+        shear1 = shear1 + self.shear_loading[idx]*np.cos(angle)
+        shear2 = shear2 + self.shear_loading[idx]*np.sin(angle)
+        rates = np.array([normal_rate*1e-6,shear1*1e-6,shear2*1e-6,dstatedt,dftcdt])
+        return rates, velocity
 
     def _finish_scalar_step(self, h):
-        # Called only after acceptance: rejected trials never change slip or rake.
+        # Commit only after acceptance. Rejected trials leave slip and rake untouched.
         idx = self.local_index
-        values = np.zeros((2, len(self.slipv)), dtype=np.float64)
-        values[0, idx] = self._rk_velocity
-        values[1, idx] = self._rk_slip_increment
-        velocity, slip_increment = self._rk_comm().allreduce(values, op=MPI.SUM)
-        if self.IfFTC:
-            ftc_values = np.zeros(len(self.slipv), dtype=np.float64)
-            ftc_values[idx] = self._rk_ftc
-            self.ftc = self._rk_comm().allreduce(ftc_values, op=MPI.SUM)
-            self.ftc_local = self._rk_ftc.copy()
-        c, s = np.cos(self.rake), np.sin(self.rake)
-        ds1, ds2 = slip_increment*c, slip_increment*s
+        increments = np.zeros((2, len(self.slipv)), dtype=np.float64)
+        increments[:,idx] = self._rk_slip_increment
+        ds1, ds2 = self._sum_allreduce_array(increments)
         u1 = ds1 - h*self.slipvC*np.cos(self.rake0)
         u2 = ds2 - h*self.slipvC*np.sin(self.rake0)
-        delta = self._rk_comm().allreduce(self._stage_elastic_rates_local(u1, u2), op=MPI.SUM)
-        eta = self.mu / (2.0*self.Cs)
-        # Incremental G*delta_slip equals G*accumulated_slip plus the initial
-        # traction, and preserves the reference traction when restarting.
-        t1 = self.Tt1o_local + (delta[1, idx] + h*self.shear_loading[idx]*c[idx] + eta*self.slipv[idx]*c[idx])*1e-6
-        t2 = self.Tt2o_local + (delta[2, idx] + h*self.shear_loading[idx]*s[idx] + eta*self.slipv[idx]*s[idx])*1e-6
-        rake = np.where(np.hypot(t1, t2) > 0, np.arctan2(t2, t1), self.rake[idx])
-        angles = np.zeros(len(self.rake), dtype=np.float64)
-        angles[idx] = rake
-        self.rake = self._rk_comm().allreduce(angles, op=MPI.SUM)
-        self.slip1 += ds1
-        self.slip2 += ds2
-        self.slip = np.hypot(self.slip1, self.slip2)
-        self.slipv = velocity
-        self.slipv1 = velocity*np.cos(self.rake)
-        self.slipv2 = velocity*np.sin(self.rake)
-        # The accepted normal stress is recomputed here from end-step slip;
-        # retain its actual addition residual, not the RK-stage normal residual.
+        if getattr(self, 'fix_Tn', False):
+            delta_normal = np.zeros(len(idx))
+        elif hasattr(self, '_ltm_packet'):
+            delta_normal = self._ltm_product(u1, u2, normal_only=True)[0]
+        else:
+            started = MPI.Wtime()
+            partial_normal = self._accepted_normal_product(u1, u2)
+            after_mvm = MPI.Wtime()
+            delta_normal = self._sum_allreduce_array(partial_normal)[idx]
+            self.mpi_mvm_compute_time += after_mvm - started
+            self.mpi_rate_reduce_time += MPI.Wtime() - after_mvm
+            self.mpi_mvm_calls += 1
+        extra = self._extra_traction_rate()
+        if extra is not None:
+            delta_normal += h*extra[0,idx]
+
+        # Preserve the accepted-step effective normal stress projection.
         saved = getattr(self, '_rk_compensation', {})
         normal, normal_residual = self._rk_compensated_add(
-            self.Tno_local, (delta[0, idx] + h*self.normal_loading[idx])*1e-6,
+            self.Tno_local, -(delta_normal+h*self.normal_loading[idx])*1e-6,
             saved.get('Tno', np.zeros_like(self.Tno_local)))
-        normal_residual[normal < 0.1] = 0.0
-        self._rk_compensation = {
-            name: value.copy() for name, value in
-            getattr(self, '_rk_trial_compensation', {}).items()
-        }
+        normal_floor = (self.P[idx] + 0.1e6)*1e-6
+        below_floor = normal < normal_floor
+        normal = np.maximum(normal, normal_floor)
+        normal_residual[below_floor] = 0.
+        self._rk_compensation = self._rk_trial_compensation.copy()
         self._rk_compensation['Tno'] = normal_residual
-        return normal, t1-eta*self.slipv1[idx]*1e-6, t2-eta*self.slipv2[idx]*1e-6
+
+        traction = self._rk_values[1:3]
+        state, ftc = self._rk_values[3:5]
+        local_velocity = self._traction_velocity(normal,traction,state,ftc)
+        local_fields = np.zeros((3, len(self.slipv)), dtype=np.float64)
+        local_fields[:2,idx] = local_velocity
+        local_fields[2,idx] = np.where(np.hypot(*traction)>0.,
+                                       np.arctan2(traction[1],traction[0]),self.rake[idx])
+        self.slipv1, self.slipv2, self.rake = self._sum_allreduce_array(local_fields)
+        self.slipv = np.hypot(self.slipv1,self.slipv2)
+        self.slip1 += ds1
+        self.slip2 += ds2
+        self.slip = np.hypot(self.slip1,self.slip2)
+        if self.IfFTC:
+            ftc_values = np.zeros(len(self.slipv), dtype=np.float64)
+            ftc_values[idx] = ftc
+            self.ftc = self._sum_allreduce_array(ftc_values)
+            self.ftc_local = self.ftc[idx].copy()
+
+        t1, t2 = traction - (self.mu/(2.0*self.Cs))*local_velocity*1e-6
+        return normal,t1,t2
 
     def Calc_Pmatrix(self):
         K=len(self.zp)
@@ -1916,8 +1925,7 @@ class QDsim:
             bv=np.copy(Tarr[k,:-1])
             bv[0]=bv[0]-2.0*self.cth*np.exp(-(z_k[0]-dz[0]/2))*g[i]*dt/dz[0]
             #B1.append(b[0])
-            #bv[-1]=bv[-1]+dt/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0
-            bv[-1]=bv[-1]+dt/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0arr[k] #changed
+            bv[-1]=bv[-1]+dt/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0
             
             Ind_term=trac[i]*1e6*slipv[i]/(self.c)*np.exp(-self.yp[:-1]*self.yp[:-1]/(2.0*halfwidth[k]*halfwidth[k]))/(sqrt(2.0*np.pi)*halfwidth[k])
             #Ind_term=self.sourcep2*trac[i]*1e6*slipv[i]/self.c
@@ -1931,8 +1939,7 @@ class QDsim:
             if(self.Ifdila==True):
                 self.dTdtmatrix[k,:-1]=np.dot(-self.Tmatrix[:-1,:-1],x)
                 self.dTdtmatrix[k,0]=self.dTdtmatrix[k,0]-2.0*self.cth*np.exp(-(z_k[0]-dz[0]/2))*g[i]/dz[0]
-                #self.dTdtmatrix[k,-2]=self.dTdtmatrix[k,-2]+1.0/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0
-                self.dTdtmatrix[k,-2]=self.dTdtmatrix[k,-2]+1.0/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0arr[k] #changed
+                self.dTdtmatrix[k,-2]=self.dTdtmatrix[k,-2]+1.0/(dz[-1]*dz[-1])*self.cth*np.exp(-(2.0*z_k[-2]+dz[-1]/2))*self.T0
                 self.dTdtmatrix[k,:-1]=self.dTdtmatrix[k,:-1]+Ind_term
             #self.dPdt0[i]=(x[0]*1e-6-self.P[i])/dt
             term1 = -np.exp(-(z_k[0] - dz[0]/2)) * (Tarr[k,0] - Tarr[k,1]+2*dz[0]*g[i]*exp(z_k[0]))
@@ -1969,8 +1976,11 @@ class QDsim:
                 self.Tt2o_local=self.Tt2o[self.local_index]
                 self.state_local=self.state[self.local_index]
                 self.ftc_local=self.ftc[self.local_index]
-                self.counts = self.diag_comm.gather(len(self.local_index), root=0)
-                self.displs = self.diag_comm.gather(self.local_index[0], root=0)
+                output_rows = self.diag_comm.gather(self.local_index, root=0)
+                if self.diag_comm.Get_rank() == 0:
+                    self._ltm_output_order = np.concatenate(output_rows)
+                    self._ltm_output_counts = [4*len(indices) for indices in output_rows]
+                    self._ltm_output_displs = np.cumsum([0] + self._ltm_output_counts[:-1])
                 self.index0=np.arange(0,len(self.eleVec),1)
                 self.index_ = np.setdiff1d(self.index0, self.local_index)
             else:
@@ -1985,464 +1995,127 @@ class QDsim:
 
 
 
-    #forward modelling using lattice matrix   
-    def simu_forward_mpi_LTM(self,dttry):
-        
-        cart_rank = self.cart_comm.Get_rank()
-        row, col = self.cart_comm.Get_coords(cart_rank)
-        if not hasattr(self, '_rk_blocks_ready'):
-            row_blocks = self.row_comm.gather(self.local_blocks, root=0)
-            if col == 0:
-                self._rk_local_blocks = [block for blocks in row_blocks for block in blocks]
-            self._rk_blocks_ready = True
-        # color = 0 if row == col else MPI.UNDEFINED  # Diagonal processes: color=0，others: UNDEFINED
-        # diag_comm = comm.Split(color, key=cart_rank)
-        #print('start:',self.step,self.Tno.shape,rank,cart_rank)
-        slipv1=np.zeros(len(self.slipv1))
-        slipv2=np.zeros(len(self.slipv2))
-        slipv1[self.local_slipv_index]=self.slipv1[self.local_slipv_index]-self.slipvC[self.local_slipv_index]*np.cos(self.rake0[self.local_slipv_index])
-        slipv2[self.local_slipv_index]=self.slipv2[self.local_slipv_index]-self.slipvC[self.local_slipv_index]*np.sin(self.rake0[self.local_slipv_index])
-        t0 = MPI.Wtime()
-        AdotV1,AdotV2,dsigmadt=self.tree_block.blocks_process_MVM(slipv1,slipv2,self.local_blocks)
-        if(self.fix_Tn==True):
-            dsigmadt=self.normal_loading
+    def simu_forward_mpi_LTM(self, dttry):
+        """Advance using the matrix blocks distributed over each Cartesian row."""
+        if not hasattr(self, '_ltm_packet'):
+            self._ltm_packet = np.empty(4 + 2*len(self.slipv), dtype=np.float64)
+            row_positions = np.empty(len(self.slipv), dtype=np.intp)
+            row_positions[self.local_index] = np.arange(len(self.local_index))
+            self._ltm_block_rows = [row_positions[block.row_cluster] for block in self.local_blocks]
+
+        packet = self._ltm_packet
+        if self.row_comm.Get_rank() == 0:
+            h, dtnext = self._simu_forward_mpi(dttry)
+            packet[:4] = 0, h, dtnext, self.time
+            packet[4:].reshape(2, -1)[:] = self.slipv1, self.slipv2
+            self.row_comm.Bcast(packet, root=0)
         else:
-            dsigmadt=dsigmadt+self.normal_loading
-        
-        #self.cart_comm.Barrier()
-        # if(cart_rank==0 or cart_rank==1 or cart_rank==2 or cart_rank==3):
-        #     np.save('AdotV%d'%cart_rank,AdotV1)
-        t1 = MPI.Wtime()
-        self.compute_time += (t1 - t0)
-        
-        #row_comm = self.cart_comm.Sub(remain_dims=[False, True])
-        #print(row,col,cart_rank,row_comm.rank)
-        diag_rank_in_row = 0  # In the row communicator, the diagonal process’s local rank is equal to the row index.
-        M=len(self.xg)
-        # Receive buffer: must be provided by all processes, but only the root uses the result
-
-        sendbuf_v1 = np.array(AdotV1, dtype=np.float64)
-        sendbuf_v2 = np.array(AdotV2, dtype=np.float64)
-        sendbuf_sig = np.array(dsigmadt, dtype=np.float64)
-
-        if col == 0:
-            recvbuf_v1  = np.zeros(M, dtype=np.float64)
-            recvbuf_v2  = np.zeros(M, dtype=np.float64)
-            recvbuf_sig = np.zeros(M, dtype=np.float64)
-        else:
-            recvbuf_v1 = np.empty(M, dtype=np.float64)
-            recvbuf_v2 = np.empty(M, dtype=np.float64)
-            recvbuf_sig = np.empty(M, dtype=np.float64)
-        #print(rank)
-        t0 = MPI.Wtime()
-        # row_comm Reduce
-        self.row_comm.Reduce(sendbuf_v1,  recvbuf_v1,  op=MPI.SUM, root=diag_rank_in_row)
-        self.row_comm.Reduce(sendbuf_v2,  recvbuf_v2,  op=MPI.SUM, root=diag_rank_in_row)
-        self.row_comm.Reduce(sendbuf_sig, recvbuf_sig, op=MPI.SUM, root=diag_rank_in_row)
-        t1 = MPI.Wtime()
-        self.comm_time += (t1 - t0)
-        if col == 0:
-            self.AdotV1 = recvbuf_v1
-            self.AdotV2 = recvbuf_v2
-            self.dsigmadt = recvbuf_sig
-            #print(np.max(self.AdotV1),rank)
-
-            
-        nrjct=0
-        h=dttry
-        running=True
-        dtnext=None
-        
-        if(col == 0):
-            h = self._limit_dc_timestep(h) #changed
-            
-            while running:
-                t0 = MPI.Wtime()
-                Tno_yhk,Tt1o_yhk,Tt2o_yhk,state_yhk=self.RungeKutte_solve_Dormand_Prince_(h)
-                t1 = MPI.Wtime()
-                self.RK_time += (t1 - t0)
-                
-                recvbuf_Relerror1 = np.zeros(1, dtype=np.float64) if cart_rank == 0 else np.empty(1, dtype=np.float64)
-                recvbuf_Relerror1 = np.ascontiguousarray(recvbuf_Relerror1)
-                self.diag_comm.Reduce(np.array([self.Relerrormax1], dtype=np.float64), recvbuf_Relerror1, op=MPI.MAX, root=0)
-                
-                recvbuf_Relerror2 = np.zeros(1, dtype=np.float64) if cart_rank == 0 else np.empty(1, dtype=np.float64)
-                recvbuf_Relerror2 = np.ascontiguousarray(recvbuf_Relerror2)
-                self.diag_comm.Reduce(np.array([self.Relerrormax2], dtype=np.float64), recvbuf_Relerror2, op=MPI.MAX, root=0)
-                if(cart_rank==0):
-                    self.RelTol1=1e-4
-                    self.RelTol2=1e-4
-                    condition1=recvbuf_Relerror1[0]/self.RelTol1
-                    condition2=recvbuf_Relerror2[0]/self.RelTol2
-                    hnew1=h*0.9*(self.RelTol1/recvbuf_Relerror1[0])**0.2
-                    hnew2=h*0.9*(self.RelTol2/recvbuf_Relerror2[0])**0.2
-                    dtnext_raw = min(hnew1, hnew2)
-                    if(max(condition1,condition2)<1.0 and not (np.isnan(condition1) or np.isnan(condition2))):
-                        #print(type(hnew1),type(condition1))
-                        dtnext=min(1.5*h,dtnext_raw)
-                        accept = 1.0
-                    
-                    
-                    else:
-                        nrjct=nrjct+1
-                        dtnext = max(0.5 * h, dtnext_raw)  # Apply a pre-emptive constraint
-                        h = dtnext
-                        
-                        #h=0.5*h
-                        #print('nrjct:',nrjct,'  condition1,',condition1,' condition2:',condition2,'  dt:',h)
-                        accept = 0.0
-                        if(h<1.e-15 or nrjct>20):
-                            print('error: dt is too small')
-                            accept = -1.0
-
-                else:
-                    dtnext = 0.0
-                    accept = 0.0
-                bcast_data = np.array([dtnext, accept], dtype=np.float64)
-                recv_bcast = np.zeros(2, dtype=np.float64)
-
-                self.diag_comm.Bcast(bcast_data if cart_rank == 0 else recv_bcast, root=0)
-
-                # 5. All diagonal processes perform broadcast reduction (parse and broadcast)
-                if cart_rank != 0:
-                    dtnext = recv_bcast[0]
-                    accept = recv_bcast[1]
-
-                # 6. All processes make a unified decision to exit
-                if accept > 0.5:        # accept == 1.0 → break
-                    self.dtnext = dtnext
+            while True:
+                started = MPI.Wtime()
+                self.row_comm.Bcast(packet, root=0)
+                if packet[0] == 0:
                     break
-                elif accept < -0.5:     # accept == -1.0 → Abort on error
-                    if cart_rank == 0:
-                        print("Simulation failed: dt too small.")
-                    comm.Abort(1)  # stop all pro
-                    break
-                else:                   # accept == 0.0 → Reject and continue the loop
-                    h = dtnext  # Update step size
-            
-            self.time=self.time+h
-            Tno_yhk,Tt1o_yhk,Tt2o_yhk=self._finish_scalar_step(h)
-            #if(rank==0):
-            #update slip rate and rake
-            Tno_yhk[Tno_yhk<0.1]=0.1
-            self.Tno_local=Tno_yhk
-            self.Tt1o_local=Tt1o_yhk
-            self.Tt2o_local=Tt2o_yhk
-            self.state_local=state_yhk
-            
-            #self.Tt_local=np.sqrt(Tt1o_yhk*Tt1o_yhk+Tt2o_yhk*Tt2o_yhk)
-            #print('self.Tt1o',np.mean(self.Tt1o),np.mean(self.Tt2o))
-
-
-            for i in range(len(self.fault_station_index)):
-                station_index = self.fault_station_index[i]
-                matches = np.flatnonzero(self.local_index == station_index)
-                #print(rank,i,self.fault_station_index)
-                if matches.size > 0:
-                    # print(rank,i,self.fault_station_index)
-                    local_station_index = int(matches[0])
-                    file = open(self.mpioutdirectory+'/'+self.faultstation_names[i], "a")
-                    # slip1_value = self.slip1[station_index]
-                    # slip2_value = self.slip2[station_index]
-                    # slip_value = self.slip[station_index]
-                    slipv1_value = self.slipv1[station_index]
-                    slipv2_value = self.slipv2[station_index]
-                    slipv_value = self.slipv[station_index]
-                    Tt1_value = self.Tt1o_local[local_station_index]
-                    Tt2_value = self.Tt2o_local[local_station_index]
-                    Tno_value = self.Tno_local[local_station_index]
-    
-                    file.write(f"{self.time:.6f} {slipv1_value:.6e} {slipv2_value:.6e} {slipv_value:.6e} {Tt1_value:.6e} {Tt2_value:.6e} {Tno_value:.6e}\n")
-
-
-
-            if(self.step%self.Para0['outsteps']==0):
-                self.Tno[:]=0
-                self.Tt1o[:]=0
-                self.Tt2o[:]=0
-                self.state[:]=0
-                self.Tno[self.local_index]=Tno_yhk
-                self.Tt1o[self.local_index]=Tt1o_yhk
-                self.Tt2o[self.local_index]=Tt2o_yhk
-                self.state[self.local_index]=state_yhk
-            #     #print(self.counts, self.displs,self.Tno.shape,Tno_yhk.shape)
-            #     #print(Tno_yhk.dtype, self.Tno.dtype)
-
-                t0 = MPI.Wtime()
-                recvbuf = np.zeros(len(self.Tno), dtype=np.float64)
-                self.diag_comm.Reduce(self.Tno, recvbuf, op=MPI.SUM, root=0)
-                if(cart_rank==0):
-                    self.Tno=recvbuf
-
-                recvbuf = np.zeros(len(self.Tt1o), dtype=np.float64) 
-                self.diag_comm.Reduce(self.Tt1o, recvbuf, op=MPI.SUM, root=0)
-                if(cart_rank==0):
-                    self.Tt1o=recvbuf
-
-                recvbuf = np.zeros(len(self.Tt2o), dtype=np.float64) 
-                self.diag_comm.Reduce(self.Tt2o, recvbuf, op=MPI.SUM, root=0)
-                if(cart_rank==0):
-                    self.Tt2o=recvbuf
-
-                recvbuf = np.zeros(len(self.state), dtype=np.float64) 
-                self.diag_comm.Reduce(self.state, recvbuf, op=MPI.SUM, root=0)
-                if(cart_rank==0):
-                    self.state=recvbuf
-
-                if(self.Ifdila==True):
-                    self.porosity[self.index_]=0
-                    recvbuf = np.zeros(len(self.porosity), dtype=np.float64)
-                    self.diag_comm.Reduce(self.porosity, recvbuf, op=MPI.SUM, root=0)
-                    if(cart_rank==0):
-                        self.porosity=recvbuf
-
-                t1 = MPI.Wtime()
-                self.comm_time += (t1 - t0)
-
-                if(cart_rank==0):
-                    self.Tt=np.sqrt(self.Tt1o*self.Tt1o+self.Tt2o*self.Tt2o)
-                    #self.rake=np.arctan2(self.Tt2o,self.Tt1o)
-                    self.fric=self.Tt/(self.Tno-self.P*1e-6)
-                
-                
-
-
-                
-
-        # Keep worker ranks on the accepted time step, including after retries.
-        step_data = np.array([h, dtnext, self.time], dtype=np.float64) if col == 0 else np.zeros(3)
-        self.row_comm.Bcast(step_data, root=diag_rank_in_row)
-        h, dtnext, self.time = step_data
+                self.mpi_velocity_reduce_time += MPI.Wtime() - started
+                self._ltm_reduce_product(normal_only=(packet[0] == 2))
+            h, dtnext, self.time = packet[1:4]
+            self.slipv1[:], self.slipv2[:] = packet[4:].reshape(2, -1)
         self.dtnext = dtnext
-        #bcast slipv in row_comm
-        t0 = MPI.Wtime()
-        self.row_comm.Bcast(self.slipv1, root=diag_rank_in_row)
-        self.row_comm.Bcast(self.slipv2, root=diag_rank_in_row)
-        t1 = MPI.Wtime()
-        self.comm_time += (t1 - t0)
-        if(self.Ifthermal==True):
-            if(col == 0):
-                Tempe,dTdt0,Tarr=self.Calc_T_implicit_mpi(h)
-                self.Tempe=Tempe
-                self.dTdt0=dTdt0
-                self.Tempearr=Tarr
-                if(self.step%self.Para0['outsteps']==0):
-                    Tarr[self.index_]=0
-                    Tempe[self.index_]=0
-                    dTdt0[self.index_]=0
-                    self.dTdt0=self.diag_comm.allreduce(dTdt0, op=MPI.SUM)
-                    self.Tempe=self.diag_comm.allreduce(Tempe, op=MPI.SUM)
-                    self.Tempearr=self.diag_comm.allreduce(Tarr, op=MPI.SUM)
-        if(self.Ifdila==True):
-            if(col == 0):
-                Pre,dPdt0,Parr=self.Calc_P_implicit_mpi(h)
-                self.dPdt0=dPdt0
-                self.P=Pre
-                self.Parr=Parr
-                if(self.step%self.Para0['outsteps']==0):
-                    Parr[self.index_]=0
-                    Pre[self.index_]=0
-                    dPdt0[self.index_]=0
-                    self.dPdt0=self.diag_comm.allreduce(dPdt0, op=MPI.SUM)
-                    self.P=self.diag_comm.allreduce(Pre, op=MPI.SUM)
-                    self.Parr=self.diag_comm.allreduce(Parr, op=MPI.SUM)
-        return h,dtnext
+        return h, dtnext
 
-    
-    
+    def simu_forward_mpi_(self, dttry):
+        return self._simu_forward_mpi(dttry)
 
-    #forward modelling
-    def simu_forward_mpi_(self,dttry):
-        #print('self.P',np.max(self.P))
-        # slipv1=self.slipv1-self.slipvC*np.cos(self.rake0)
-        # slipv2=self.slipv2-self.slipvC*np.sin(self.rake0)
-        # #Calculating Kv first
-        # #comm.Barrier()
-        # t0 = MPI.Wtime()
-       
-
-        # AdotV1,AdotV2,dsigmadt=self.tree_block.blocks_process_MVM(slipv1,slipv2,self.local_blocks)
-        # if(self.fix_Tn==True):
-        #     dsigmadt=self.normal_loading
-        # else:
-        #     dsigmadt=dsigmadt+self.normal_loading
-
-        
-        # t1 = MPI.Wtime()
-        # self.compute_time += (t1 - t0)
-        
-        # #Combine results from all ranks
-        # t0 = MPI.Wtime()
-        # self.dsigmadt=comm.allreduce(dsigmadt, op=MPI.SUM)
-        # self.AdotV1=comm.allreduce(AdotV1, op=MPI.SUM)
-        # self.AdotV2=comm.allreduce(AdotV2, op=MPI.SUM)
-        # t1 = MPI.Wtime()
-        # self.comm_time += (t1 - t0)
-        #print(np.max(self.AdotV1),rank)
-
-        #comm.Barrier()
-        #if(rank==0):
-        #    print(self.AdotV2[100:120])
-
-        nrjct=0
-        #h=dttry
-        h=self._limit_dc_timestep(dttry) #changed
-        running=True
-        dtnext=None
-
-        while running:
-            t0 = MPI.Wtime()
-            Tno_yhk,Tt1o_yhk,Tt2o_yhk,state_yhk=self.RungeKutte_solve_Dormand_Prince_(h)
-            t1 = MPI.Wtime()
-            self.RK_time += (t1 - t0)
-            global_Relerrormax1 = comm.allreduce(self.Relerrormax1, op=MPI.MAX)
-            global_Relerrormax2 = comm.allreduce(self.Relerrormax2, op=MPI.MAX)
-            # global_Relerrormax1=comm.bcast(global_Relerrormax1, root=0)
-            # global_Relerrormax2=comm.bcast(global_Relerrormax2, root=0)
-            self.RelTol1=1e-4
-            self.RelTol2=1e-4
-            condition1=global_Relerrormax1/self.RelTol1
-            condition2=global_Relerrormax2/self.RelTol2
-            hnew1=h*0.9*(self.RelTol1/global_Relerrormax1)**0.2
-            hnew2=h*0.9*(self.RelTol2/global_Relerrormax2)**0.2
-            #print(hnew1,hnew2)
-            
-            if(max(condition1,condition2)<1.0 and not (np.isnan(condition1) or np.isnan(condition2))):
-                #print(type(hnew1),type(condition1))
-                dtnext=min(hnew1,hnew2)
-                dtnext=min(1.5*h,dtnext)
+    def _simu_forward_mpi(self, dttry):
+        """Shared adaptive step controller and accepted-state update."""
+        rk_comm = self._rk_comm()
+        h = dttry
+        self.RelTol1, self.RelTol2 = 1e-4, RK_VELOCITY_RTOL
+        tolerances = np.array([self.RelTol1, self.RelTol2])
+        for rejected in range(21):
+            started = MPI.Wtime()
+            _, _, _, state = self.RungeKutte_solve_Dormand_Prince_(h)
+            self.RK_time += MPI.Wtime() - started
+            errors = np.array([self.Relerrormax1, self.Relerrormax2])
+            errors[~np.isfinite(errors)] = np.inf
+            global_errors = np.empty_like(errors)
+            rk_comm.Allreduce(errors, global_errors, op=MPI.MAX)
+            suggested = h*0.9*np.min((tolerances/global_errors)**0.2)
+            if np.all(global_errors < tolerances):
+                dtnext = min(1.5*h, suggested)
                 break
-                
-                
-            else:
-                nrjct=nrjct+1
-                dtnext=min(hnew1,hnew2)
-                h=max(0.5*h,dtnext)
-                #h=0.5*h
-                #print('nrjct:',nrjct,'  condition1,',condition1,' condition2:',condition2,'  dt:',h)
+            next_h = max(0.5*h, suggested)
+            if next_h < 1e-15 or rejected == 20:
+                if rk_comm.Get_rank() == 0:
+                    print(f'RK step rejected at iteration {self.step}: dt={h:.17g} s, '
+                          f'next dt={next_h:.17g} s, errors={global_errors}.', flush=True)
+                comm.Abort(1)
+                raise SystemExit(1)
+            h = next_h
 
-                if(h<1.e-15 or nrjct>20):
-                    print('error: dt is too small')
-                    sys.exit()
+        self.Tno_local, self.Tt1o_local, self.Tt2o_local = self._finish_scalar_step(h)
+        self.time += h
+        self.state_local = state
 
-        self.time=self.time+h
-        Tno_yhk,Tt1o_yhk,Tt2o_yhk=self._finish_scalar_step(h)
+        output_due = self.step % self.Para0['outsteps'] == 0
+        if self.Ifthermal:
+            self.Tempe, self.dTdt0, self.Tempearr = self.Calc_T_implicit_mpi(h)
+            if output_due:
+                for name in ('dTdt0', 'Tempe', 'Tempearr'):
+                    values = getattr(self, name)
+                    values[self.index_] = 0
+                    setattr(self, name, rk_comm.allreduce(values, op=MPI.SUM))
+        if self.Ifdila:
+            self.P, self.dPdt0, self.Parr = self.Calc_P_implicit_mpi(h)
+            if output_due:
+                for name in ('dPdt0', 'P', 'Parr'):
+                    values = getattr(self, name)
+                    values[self.index_] = 0
+                    setattr(self, name, rk_comm.allreduce(values, op=MPI.SUM))
+        self._output_accepted_fault_step(rk_comm)
+        return h, dtnext
 
-        #if(rank==0):
-        #update slip rate and rake
-        Tno_yhk[Tno_yhk<0.1]=0.1 #constrain normal stress above 0.1 MPa
-        self.Tno_local=Tno_yhk
-        
-        self.Tt1o_local=Tt1o_yhk
-        self.Tt2o_local=Tt2o_yhk
-        self.state_local=state_yhk
-
-        # if(len(self.indexTnnegtive)>0):
-        #     dVdt1=2*self.Cs/self.mu*AdotV1[self.indexTnnegtive]
-        #     dVdt2=2*self.Cs/self.mu*AdotV2[self.indexTnnegtive]
-        #     local_index_Tno=self.local_index[self.indexTnnegtive]
-        #     slipv1_=np.copy(self.slipv1[local_index_Tno])
-        #     slipv2_=np.copy(self.slipv2[local_index_Tno])
-        
-        #self.Tt_local=np.sqrt(Tt1o_yhk*Tt1o_yhk+Tt2o_yhk*Tt2o_yhk)
-        #print('self.Tt1o',np.mean(self.Tt1o),np.mean(self.Tt2o))
-
-        for i in range(len(self.fault_station_index)):
-            station_index = self.fault_station_index[i]
+    def _output_accepted_fault_step(self, rk_comm):
+        for i, station_index in enumerate(self.fault_station_index):
             matches = np.flatnonzero(self.local_index == station_index)
-            #print(rank,i,self.fault_station_index)
-            if matches.size > 0:
-                # print(rank,i,self.fault_station_index)
-                local_station_index = int(matches[0])
-                file = open(self.mpioutdirectory+'/'+self.faultstation_names[i], "a")
-                # slip1_value = self.slip1[station_index]
-                # slip2_value = self.slip2[station_index]
-                # slip_value = self.slip[station_index]
-                slipv1_value = self.slipv1[station_index]
-                slipv2_value = self.slipv2[station_index]
-                slipv_value = self.slipv[station_index]
-                Tt1_value = self.Tt1o_local[local_station_index]
-                Tt2_value = self.Tt2o_local[local_station_index]
-                Tno_value = self.Tno_local[local_station_index]
+            if matches.size:
+                local = int(matches[0])
+                with open(os.path.join(self.mpioutdirectory, self.faultstation_names[i]), 'a') as stream:
+                    stream.write(f'{self.time:.6f} {self.slipv1[station_index]:.6e} '
+                                 f'{self.slipv2[station_index]:.6e} {self.slipv[station_index]:.6e} '
+                                 f'{self.Tt1o_local[local]:.6e} {self.Tt2o_local[local]:.6e} '
+                                 f'{self.Tno_local[local]:.6e}\n')
+        if self.step % self.Para0['outsteps'] != 0:
+            return
 
-                file.write(f"{self.time:.6f} {slipv1_value:.6e} {slipv2_value:.6e} {slipv_value:.6e} {Tt1_value:.6e} {Tt2_value:.6e} {Tno_value:.6e}\n")
+        started = MPI.Wtime()
+        root = rk_comm.Get_rank() == 0
+        local_fields = (self.Tno_local, self.Tt1o_local, self.Tt2o_local, self.state_local)
+        if self.Lt_jud:
+            # Lattice rows are spatial partitions and may be discontiguous globally.
+            packed = np.column_stack(local_fields)
+            receive = None
+            if root:
+                gathered = np.empty((len(self.slipv), 4), dtype=np.float64)
+                receive = (gathered, self._ltm_output_counts, self._ltm_output_displs, MPI.DOUBLE)
+            rk_comm.Gatherv(packed, receive, root=0)
+            if root:
+                for field, values in zip((self.Tno, self.Tt1o, self.Tt2o, self.state), gathered.T):
+                    field[self._ltm_output_order] = values
+        else:
+            for local, global_field in zip(local_fields, (self.Tno, self.Tt1o, self.Tt2o, self.state)):
+                receive = (global_field, self.counts, self.displs, MPI.DOUBLE) if root else None
+                rk_comm.Gatherv(local, receive, root=0)
 
-
-
-
-
-
-                
-                
-        
-
-        if(self.step%self.Para0['outsteps']==0):
-            #print(self.counts, self.displs,self.Tno.shape,Tno_yhk.shape)
-            #print(Tno_yhk.dtype, self.Tno.dtype)
-            t0 = MPI.Wtime()
-            comm.Gatherv(sendbuf=Tno_yhk,recvbuf=(self.Tno, (self.counts, self.displs)), root=0)
-            comm.Gatherv(sendbuf=Tt1o_yhk,recvbuf=(self.Tt1o, (self.counts, self.displs)), root=0)
-            comm.Gatherv(sendbuf=Tt2o_yhk,recvbuf=(self.Tt2o, (self.counts, self.displs)), root=0)
-            comm.Gatherv(sendbuf=state_yhk,recvbuf=(self.state, (self.counts, self.displs)), root=0)
-            
-            if(self.Ifdila==True):
-                self.porosity[self.index_]=0
-                recvbuf = np.zeros(len(self.porosity), dtype=np.float64) 
-                comm.Reduce(self.porosity, recvbuf, op=MPI.SUM, root=0)
-                if(rank==0):
-                    self.porosity=recvbuf
-            
-            t1 = MPI.Wtime()
-            self.comm_time += (t1 - t0)
-            if(rank==0):
-                self.Tt=np.sqrt(self.Tt1o*self.Tt1o+self.Tt2o*self.Tt2o)
-                #self.rake=np.arctan2(self.Tt2o,self.Tt1o)
-                self.fric=self.Tt/(self.Tno-self.P*1e-6)
-
-                
-
-            if(self.Ifdila==False):
-                t0 = MPI.Wtime()
-                comm.Gatherv(sendbuf=state_yhk,recvbuf=(self.state, (self.counts, self.displs)), root=0)
-                t1 = MPI.Wtime()
-                self.comm_time += (t1 - t0)
-            
-        #update temperature
-        if(self.Ifthermal==True):
-            Tempe,dTdt0,Tarr=self.Calc_T_implicit_mpi(h)
-            self.Tempe=Tempe
-            self.dTdt0=dTdt0
-            self.Tempearr=Tarr
-            if(self.step%self.Para0['outsteps']==0):
-                Tarr[self.index_]=0
-                Tempe[self.index_]=0
-                dTdt0[self.index_]=0
-                self.dTdt0=comm.allreduce(dTdt0, op=MPI.SUM)
-                self.Tempe=comm.allreduce(Tempe, op=MPI.SUM)
-                self.Tempearr=comm.allreduce(Tarr, op=MPI.SUM)
-
-        #update Pore pressure
-
-        if(self.Ifdila==True):
-            #comm.Allgatherv(sendbuf=state_yhk,recvbuf=(self.state, (self.counts, self.displs)))
-            Pre,dPdt0,Parr=self.Calc_P_implicit_mpi(h)
-            
-            self.dPdt0=dPdt0
-            self.P=Pre
-            self.Parr=Parr
-            if(self.step%self.Para0['outsteps']==0):
-                Parr[self.index_]=0
-                Pre[self.index_]=0
-                dPdt0[self.index_]=0
-                self.dPdt0=comm.allreduce(dPdt0, op=MPI.SUM)
-                self.P=comm.allreduce(Pre, op=MPI.SUM)
-                self.Parr=comm.allreduce(Parr, op=MPI.SUM)
-
-        
-
-        return h,dtnext
-    
-
+        if self.Ifdila:
+            self.porosity[self.index_] = 0
+            recv = np.empty_like(self.porosity) if root else None
+            rk_comm.Reduce(self.porosity, recv, op=MPI.SUM, root=0)
+            if root:
+                self.porosity = recv
+        self.comm_time += MPI.Wtime() - started
+        if root:
+            self.Tt = np.sqrt(self.Tt1o*self.Tt1o + self.Tt2o*self.Tt2o)
+            self.fric = self.Tt/(self.Tno-self.P*1e-6)
 
     # def calc_loading_rate(self):
     #     import greenfunctions_lib.dislocation_lib as dislocation_lib
@@ -2471,6 +2144,16 @@ class QDsim:
         return updated, (updated - old) - corrected
 
     def RungeKutte_solve_Dormand_Prince_(self,h):
+        if self.time+h==self.time:
+            rk_comm=self._rk_comm()
+            if rk_comm.Get_rank()==0:
+                print(f'RK step rejected: time + dt == time at iteration {self.step} '
+                      f'(time={self.time:.17g} s, dt={h:.17g} s, '
+                      f'clock spacing={np.spacing(self.time):.17g} s).',flush=True)
+            rk_comm.Barrier()
+            comm.Abort(1)
+            raise SystemExit(1)
+
         B21=.2
         B31=3./40
         B32=9./40.
@@ -2503,142 +2186,60 @@ class QDsim:
         B86=187./2100.
         B87=1./40.
 
-        """  
-        Tno=self.Tno_local
-        slipv=self.slipv[self.local_index]
-        state=self.state_local
-        ftc=self.ftc_local if self.IfFTC else np.zeros_like(state)
-        old_values = {'Tno': Tno, 'slipv': slipv, 'state': state, 'ftc': ftc}
+        idx = self.local_index
+        damping_mpa = self.mu/(2.0*self.Cs)*1e-6
+        ftc = self.ftc_local if self.IfFTC else np.zeros_like(self.state_local)
+        # Keep the elastic driving traction as the RK variable and apply damping
+        # within the friction solve and when converting back to stored tractions.
+        old_values = np.array([
+            self.Tno_local,
+            self.Tt1o_local+damping_mpa*self.slipv1[idx],
+            self.Tt2o_local+damping_mpa*self.slipv2[idx],
+            self.state_local,
+            ftc,
+        ])
+        fields = ('Tno','traction1','traction2','state','ftc')
         saved = getattr(self, '_rk_compensation', {})
-        residuals = {
-            name: saved[name] if name in saved and saved[name].shape == value.shape
-            else np.zeros_like(value)
-            for name, value in old_values.items()
-        }
-        trial_residuals = {}
-        """
-        Tno = self.Tno_local
-        slipv = self.slipv[self.local_index]
+        compensation = np.zeros_like(old_values)
+        for row,name in enumerate(fields):
+            if name in saved and saved[name].shape == old_values[row].shape:
+                compensation[row] = saved[name]
 
-        state = self.state_local.copy()
-        ftc = (
-            self.ftc_local.copy()
-            if self.IfFTC else np.zeros_like(state)
-        )
+        def stage_update(increment):
+            return self._rk_compensated_add(old_values,h*increment,compensation)
 
-        cut = np.zeros_like(ftc, dtype=bool)
-        if self.IfFTC and self.ftc_target == 0.0:
-            cut = ((ftc > 0.0) & (ftc <= 1e-8) & (slipv >= 0.0) & (slipv < self.ftc_Vtransition) & (slipv <= self.ftc_Vw[self.local_index]))
+        # The Dormand-Prince coefficients also quadrature the two slip components.
+        k1, v1 = self.derivative_(old_values)
+        k2, _ = self.derivative_(stage_update(B21*k1)[0])
+        k3, v3 = self.derivative_(stage_update(B31*k1+B32*k2)[0])
+        k4, v4 = self.derivative_(stage_update(B41*k1+B42*k2+B43*k3)[0])
+        k5, v5 = self.derivative_(stage_update(B51*k1+B52*k2+B53*k3+B54*k4)[0])
+        k6, v6 = self.derivative_(stage_update(B61*k1+B62*k2+B63*k3+B64*k4+B65*k5)[0])
+        fifth, residuals = stage_update(B71*k1+B73*k3+B74*k4+B75*k5+B76*k6)
+        k7, velocity_fifth = self.derivative_(fifth)
+        fourth = stage_update(B81*k1+B83*k3+B84*k4+B85*k5+B86*k6+B87*k7)[0]
+        velocity_fourth = self._traction_velocity(fourth[0],fourth[1:3],fourth[3],fourth[4])
 
-        state[cut] -= ftc[cut]
-        ftc[cut] = 0.0
-
-        old_values = {
-            'Tno': Tno, 'slipv': slipv,
-            'state': state, 'ftc': ftc,
-        }
-        saved = getattr(self, '_rk_compensation', {})
-        residuals = {
-            name: (
-                saved[name].copy()
-                if name in saved and saved[name].shape == value.shape
-                else np.zeros_like(value)
-            )
-            for name, value in old_values.items()
-        }
-
-        residuals['ftc'][cut] = 0.0
-        residuals['state'][cut] = 0.0
-        trial_residuals = {}   #changed
-    
-        def rk_add(name, increment):
-            # Every stage starts from the same accepted value and residual.
-            updated, residual = self._rk_compensated_add(
-                old_values[name], increment, residuals[name])
-            trial_residuals[name] = residual
-            return updated
-        
-        
-
-        # Integrate stage speeds; commit accumulated slip only on acceptance.
-        slip_quadrature = B71*slipv
-        dstatedt1,dsigmadt1,dVdt1,dftcdt1=self.derivative_(Tno,slipv,state,ftc)
-        
-        
-        Tno_yhk=rk_add('Tno', h*B21*dsigmadt1)
-        slipv_yhk=rk_add('slipv', h*B21*dVdt1)
-        state_yhk=rk_add('state', h*B21*dstatedt1)
-        ftc_yhk=rk_add('ftc', h*B21*dftcdt1)
-        dstatedt2,dsigmadt2,dVdt2,dftcdt2=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        
-        Tno_yhk=rk_add('Tno', h*(B31*dsigmadt1+B32*dsigmadt2))
-        slipv_yhk=rk_add('slipv', h*(B31*dVdt1+B32*dVdt2))
-        state_yhk=rk_add('state', h*(B31*dstatedt1+B32*dstatedt2))
-        ftc_yhk=rk_add('ftc', h*(B31*dftcdt1+B32*dftcdt2))
-        
-        slip_quadrature += B73*slipv_yhk
-        dstatedt3,dsigmadt3,dVdt3,dftcdt3=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        Tno_yhk=rk_add('Tno', h*(B41*dsigmadt1+B42*dsigmadt2+B43*dsigmadt3))
-        slipv_yhk=rk_add('slipv', h*(B41*dVdt1+B42*dVdt2+B43*dVdt3))
-        state_yhk=rk_add('state', h*(B41*dstatedt1+B42*dstatedt2+B43*dstatedt3))
-        ftc_yhk=rk_add('ftc', h*(B41*dftcdt1+B42*dftcdt2+B43*dftcdt3))
-
-        slip_quadrature += B74*slipv_yhk
-        dstatedt4,dsigmadt4,dVdt4,dftcdt4=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        Tno_yhk=rk_add('Tno', h*(B51*dsigmadt1+B52*dsigmadt2+B53*dsigmadt3+B54*dsigmadt4))
-        slipv_yhk=rk_add('slipv', h*(B51*dVdt1+B52*dVdt2+B53*dVdt3+B54*dVdt4))
-        state_yhk=rk_add('state', h*(B51*dstatedt1+B52*dstatedt2+B53*dstatedt3+B54*dstatedt4))
-        ftc_yhk=rk_add('ftc', h*(B51*dftcdt1+B52*dftcdt2+B53*dftcdt3+B54*dftcdt4))
-
-        slip_quadrature += B75*slipv_yhk
-        dstatedt5,dsigmadt5,dVdt5,dftcdt5=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        Tno_yhk=rk_add('Tno', h*(B61*dsigmadt1+B62*dsigmadt2+B63*dsigmadt3+B64*dsigmadt4+B65*dsigmadt5))
-        slipv_yhk=rk_add('slipv', h*(B61*dVdt1+B62*dVdt2+B63*dVdt3+B64*dVdt4+B65*dVdt5))
-        state_yhk=rk_add('state', h*(B61*dstatedt1+B62*dstatedt2+B63*dstatedt3+B64*dstatedt4+B65*dstatedt5))
-        ftc_yhk=rk_add('ftc', h*(B61*dftcdt1+B62*dftcdt2+B63*dftcdt3+B64*dftcdt4+B65*dftcdt5))
-        
-
-        slip_quadrature += B76*slipv_yhk
-        dstatedt6,dsigmadt6,dVdt6,dftcdt6=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        Tno_yhk=rk_add('Tno', h*(B71*dsigmadt1+B73*dsigmadt3+B74*dsigmadt4+B75*dsigmadt5+B76*dsigmadt6))
-        slipv_yhk=rk_add('slipv', h*(B71*dVdt1+B73*dVdt3+B74*dVdt4+B75*dVdt5+B76*dVdt6))
-        state_yhk=rk_add('state', h*(B71*dstatedt1+B73*dstatedt3+B74*dstatedt4+B75*dstatedt5+B76*dstatedt6))
-        ftc_yhk=rk_add('ftc', h*(B71*dftcdt1+B73*dftcdt3+B74*dftcdt4+B75*dftcdt5+B76*dftcdt6))
-        
-        # Preserve the fifth-order residuals before the embedded estimate.
-        self._rk_trial_compensation = trial_residuals.copy()
-        dstatedt7,dsigmadt7,dVdt7,dftcdt7=self.derivative_(Tno_yhk,slipv_yhk,state_yhk,ftc_yhk)
-        Tno_yhk8=rk_add('Tno', h*(B81*dsigmadt1+B83*dsigmadt3+B84*dsigmadt4+B85*dsigmadt5+B86*dsigmadt6+B87*dsigmadt7))
-        slipv_yhk8=rk_add('slipv', h*(B81*dVdt1+B83*dVdt3+B84*dVdt4+B85*dVdt5+B86*dVdt6+B87*dVdt7))
-        state_yhk8=rk_add('state', h*(B81*dstatedt1+B83*dstatedt3+B84*dstatedt4+B85*dstatedt5+B86*dstatedt6+B87*dstatedt7))
-        ftc_yhk8=rk_add('ftc', h*(B81*dftcdt1+B83*dftcdt3+B84*dftcdt4+B85*dftcdt5+B86*dftcdt6+B87*dftcdt7))
-        
-
-        state_yhk_err=np.abs(state_yhk8-state_yhk)
-        slipv_yhk_err=np.abs(slipv_yhk8-slipv_yhk)
-        
-        
-
-
-        self.Relerrormax1=np.max(np.abs(state_yhk_err/state_yhk8))+1e-10
-
-        
-        self.Relerrormax2=np.max(np.abs(slipv_yhk_err)/(np.abs(slipv_yhk8)+1e-30))+1e-10
-        if np.any(slipv_yhk < 0) or not np.all(np.isfinite(slipv_yhk)):
+        self.Relerrormax1 = np.max(np.abs((fourth[3]-fifth[3])/fourth[3]))+1e-10
+        velocity_scale = RK_VELOCITY_ATOL+RK_VELOCITY_RTOL*np.maximum(
+            self.slipv[idx],np.hypot(*velocity_fifth))
+        velocity_error = np.max(np.hypot(*(velocity_fourth-velocity_fifth))/velocity_scale)
+        # Controllers divide by RelTol2; keep this error on the relative-tolerance scale.
+        self.Relerrormax2 = max(RK_VELOCITY_RTOL*velocity_error,1e-10)
+        if not np.isfinite(velocity_error) or not np.isfinite(fifth[:3]).all():
             self.Relerrormax2 = np.inf
         if self.IfFTC:
-            ftc_scale = self.ftc_atol + self.ftc_rtol*np.maximum(np.abs(ftc_yhk), np.abs(ftc_yhk8))
-            # Outer controllers use RelTol1=1e-4; normalize to that scale.
-            ftc_error = np.max(np.abs(ftc_yhk8-ftc_yhk)/ftc_scale)
-            self.Relerrormax1 = max(self.Relerrormax1, 1e-4*ftc_error)
-            if not np.all(np.isfinite(ftc_yhk)) or not np.isfinite(ftc_error) or np.any(ftc_yhk < 0):
+            ftc_scale = self.ftc_atol+self.ftc_rtol*np.maximum(np.abs(fifth[4]),np.abs(fourth[4]))
+            ftc_error = np.max(np.abs(fourth[4]-fifth[4])/ftc_scale)
+            self.Relerrormax1 = max(self.Relerrormax1,1e-4*ftc_error)
+            if not np.isfinite(ftc_error) or np.any(fifth[4]<0.):
                 self.Relerrormax1 = np.inf
-        self._rk_ftc = ftc_yhk
-        self._rk_slip_increment = h*slip_quadrature
-        self._rk_velocity = slipv_yhk
 
-        return Tno_yhk,self.Tt1o_local.copy(),self.Tt2o_local.copy(),state_yhk
-    
+        self._rk_trial_compensation = dict(zip(fields,residuals))
+        self._rk_values = fifth
+        self._rk_slip_increment = h*(B71*v1+B73*v3+B74*v4+B75*v5+B76*v6)
+        # The controller commits the shear and normal tractions after acceptance.
+        return fifth[0],self.Tt1o_local.copy(),self.Tt2o_local.copy(),fifth[3]
 
     #def ouputVTK(self,**kwargs):
     def writeVTK(self,fname):
@@ -2976,22 +2577,3 @@ class QDsim:
 
         # plt.pcolor(slipv_mesh)
         # plt.show()
-
-
-
-
-
-            
-        
-        
-
-
-
-
-
-
-
-        
-
-    
-

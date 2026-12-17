@@ -570,7 +570,10 @@ Matrix3d compute_stress_kernel(const Vector3d& obs, const Vector3d& xi, const Ve
                 }
             }
             
-            double val = -lambda*(term_lambda+eps_plastic.trace()) - (term_mu+2.0*eps_plastic(k,l))*mu;
+            // The volumetric eigenstress contributes only to diagonal components.
+            const double volumetric_eigenstrain = (k == l) ? eps_plastic.trace() : 0.0;
+            const double val = -lambda * (term_lambda + volumetric_eigenstrain)
+                               - mu * (term_mu + 2.0 * eps_plastic(k, l));
             
             //double val = -(term_lambda + term_mu);
             stress(k, l) = val;

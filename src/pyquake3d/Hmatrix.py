@@ -1749,18 +1749,56 @@ class BlockTree:
         counts.append(current_count)
         #print(load_masks,counts)
         return counts
+
+    @staticmethod
+    def estimate_block_mvm_cost(block):
+        """Estimate one block's matrix-vector work from its stored factors.
+
+        Block count is a poor proxy for work because dense blocks and ACA
+        blocks can differ by orders of magnitude.  Counting stored matrix
+        entries closely tracks the BLAS work performed by blocks_process_MVM.
+        """
+        if getattr(block, 'judaca', False):
+            A = np.asarray(block.A)
+            B = np.asarray(block.B)
+            return max(1, int(A.size + B.size))
+
+        total = 0
+        for name in ('Mf_A1s', 'Mf_A2s', 'Mf_Bs',
+                     'Mf_A1d', 'Mf_A2d', 'Mf_Bd'):
+            matrix = getattr(block, name, None)
+            if matrix is not None:
+                total += np.asarray(matrix).size
+        if total:
+            return int(total)
+        return max(1, len(block.row_cluster) * len(block.col_cluster))
+
+    def partition_blocks_by_mvm_cost(self, blocks_to_process, num_parts):
+        """LPT partition: place each largest block on the lightest rank."""
+        if num_parts < 1:
+            raise ValueError("num_parts must be positive")
+        chunks = [[] for _ in range(num_parts)]
+        loads = [0] * num_parts
+        weighted = [
+            (self.estimate_block_mvm_cost(block), index, block)
+            for index, block in enumerate(blocks_to_process)
+        ]
+        for cost, index, block in sorted(weighted, key=lambda item: (-item[0], item[1])):
+            target = min(range(num_parts), key=lambda part: (loads[part], part))
+            chunks[target].append((index, block))
+            loads[target] += cost
+
+        # Restore the original order within a rank for reproducible accumulation.
+        chunks = [[block for _, block in sorted(chunk, key=lambda item: item[0])]
+                  for chunk in chunks]
+        return chunks, loads
             
 
 
     def parallel_block_scatter_send(self, blocks_to_process, target_ranks=None, plotHmatrix=False):
         
         local_blocks = []
-        n_task_per_proc = 50
-        
-        Nb=comm.bcast(len(blocks_to_process),root=0)
-        if(Nb/size<n_task_per_proc):
-            n_task_per_proc=int(Nb/size*0.9)
-        #print('n_task_per_proc',n_task_per_proc,size)
+        max_batches = 50
         if rank == 0:
             num_blocks = len(blocks_to_process)
             print(f'num_blocks: {num_blocks}')
@@ -1786,17 +1824,28 @@ class BlockTree:
             includes_zero = 0 in target_ranks
             zero_idx = all_targets.index(0) if includes_zero else -1
             
-            # Distribute blocks evenly
-            counts = [num_blocks // num_total] * num_total
+            # Balance actual MVM work rather than the number of tree leaves.
+            legacy_counts = [num_blocks // num_total] * num_total
             for i in range(num_blocks % num_total):
-                counts[i] += 1
-            #counts_=self.estimate_rank_load(blocks_to_process)
-            #print('couts: ',counts,counts_)
-            task_chunks = []
-            start = 0
-            for c in counts:
-                task_chunks.append(blocks_to_process[start:start + c])
-                start += c
+                legacy_counts[i] += 1
+            legacy_loads = []
+            legacy_start = 0
+            for count in legacy_counts:
+                legacy_loads.append(sum(
+                    self.estimate_block_mvm_cost(block)
+                    for block in blocks_to_process[legacy_start:legacy_start + count]))
+                legacy_start += count
+            legacy_mean = sum(legacy_loads) / num_total
+            legacy_imbalance = max(legacy_loads) / legacy_mean if legacy_mean else 1.0
+
+            task_chunks, predicted_loads = self.partition_blocks_by_mvm_cost(
+                blocks_to_process, num_total)
+            mean_load = sum(predicted_loads) / num_total
+            imbalance = max(predicted_loads) / mean_load if mean_load else 1.0
+            print('Hmatrix legacy contiguous assignment loads:', legacy_loads, flush=True)
+            print(f'Hmatrix legacy predicted max/mean imbalance: {legacy_imbalance:.6f}', flush=True)
+            print('Hmatrix MVM weighted assignment loads:', predicted_loads, flush=True)
+            print(f'Hmatrix MVM predicted max/mean imbalance: {imbalance:.6f}', flush=True)
             
             # rank 0 的 local_blocks
             if includes_zero:
@@ -1811,21 +1860,14 @@ class BlockTree:
                 if tgt == 0:  # Skip sending to self
                     continue
                 chunk = task_chunks[idx]
-                if not chunk:  # Skip empty chunks
-                    continue
-                batch_size = max(1, len(chunk) // n_task_per_proc)
-                start = 0
                 base_tag = 77 + tgt * 100  # Unique tag cardinality
-                
-                for j in range(n_task_per_proc):
-                    end = start + batch_size if j < n_task_per_proc - 1 else len(chunk)
-                    
-                    sub_chunk = chunk[start:end]
-                    if sub_chunk:
-                        comm.send(sub_chunk, dest=tgt, tag=base_tag + j)
-                    start = end
-                    if(end==len(chunk)):
-                        break
+                num_batches = min(max_batches, len(chunk))
+                comm.send(num_batches, dest=tgt, tag=base_tag)
+                if num_batches:
+                    batch_size = (len(chunk) + num_batches - 1) // num_batches
+                    for j in range(num_batches):
+                        sub_chunk = chunk[j * batch_size:(j + 1) * batch_size]
+                        comm.send(sub_chunk, dest=tgt, tag=base_tag + j + 1)
                     
                 print(f'rank {tgt} assigned {len(chunk)} blocks')
         
@@ -1837,13 +1879,10 @@ class BlockTree:
             if rank in target_ranks:
                 local_blocks = []
                 base_tag = 77 + rank * 100
-                for j in range(n_task_per_proc):
-                    #print(j,rank)
-                    try:
-                        task = comm.recv(source=0, tag=base_tag + j)
-                        local_blocks.extend(task)
-                    except Exception:  # The last batch may be empty
-                        break
+                num_batches = comm.recv(source=0, tag=base_tag)
+                for j in range(1, num_batches + 1):
+                    task = comm.recv(source=0, tag=base_tag + j)
+                    local_blocks.extend(task)
                 #print(f'rank {rank} received {len(local_blocks)} blocks')
             else:
                 print(f'rank {rank} idle (not targeted)')
@@ -1857,88 +1896,34 @@ class BlockTree:
     
 
     #Assign missions for forward iteration each rank with completed blocks submatrice
-    def parallel_block_scatter_send_(self, blocks_to_process,rows,cols, plotHmatrix=False):
-        local_blocks = None
-        n_task_per_proc = 50
-        if rank == 0:
-            num_rows = len(blocks_to_process)
-            assert num_rows == rows, f"blocks_to_process length ({num_rows}) must match rows ({rows})"
-            print(f'num_rows: {num_rows}, total blocks per row: {[len(row_blocks) for row_blocks in blocks_to_process]}')
-            
-            # Prepare task distribution for each row
-            task_chunks_per_row = {}  # dict: row_id -> list of chunks for each col in row
-            
-            for i in range(rows):
-                # row_blocks = blocks_to_process[i]
-                # num_blocks = len(row_blocks)
-                
-                # # Evenly distribute to the cols processes for that row
-                # counts = [num_blocks // cols] * cols
-                # for j in range(num_blocks % cols):
-                #     counts[j] += 1
-                
-                task_chunks = []
-                # start = 0
-                for blocks in blocks_to_process[i]:
-                    task_chunks.append(blocks)
-                    #start += c
-                
-                task_chunks_per_row[i] = task_chunks
-                print(f'Row {i}: chunks lengths: {[len(c) for c in task_chunks]}')
-            
-            # Rank 0 keeps its own chunk (row 0, col 0)
-            local_blocks = task_chunks_per_row[0][0]
-            
-            # Send to other processes: for each row, send to all processes in that row (skip itself)
-            for i in range(rows):
-                for j in range(cols):
-                    target_rank = i * cols + j
-                    if target_rank == 0:
-                        continue  # Skip self
-                    
-                    target_chunks = task_chunks_per_row[i][j]
-                    batch = int(len(target_chunks) / n_task_per_proc)
-                    start = 0
-                    for k in range(n_task_per_proc):
-                        if k < n_task_per_proc - 1:
-                            chunk = target_chunks[start:start + batch]
-                        else:
-                            chunk = target_chunks[start:]
-                        
-                        # Send the chunk and optionally attach the row ID so the receiver can verify it
-                        send_data = {'row': i, 'chunk': chunk}
-                        comm.send(send_data, dest=target_rank, tag=77 + k)
-                        start += batch
-            
-            # Optional: save all chunks for plotting
-            self.task_chunks_per_row = task_chunks_per_row
-        
-        else:
-            # Non-zero processes: receive data according to their own row
+    def parallel_block_scatter_send_(self, blocks_to_process, rows, cols, plotHmatrix=False):
+        """Distribute the blocks of each Cartesian row in nonempty batches."""
+        if rank != 0:
+            nbatches = comm.recv(source=0, tag=76)
             local_blocks = []
-            batch_received = 0
-            for j in range(n_task_per_proc):
-                recv_data = comm.recv(source=0, tag=77 + j)
-                received_row = recv_data['row']
-                #assert received_row == row, f"Received row {received_row} mismatch with my row {row}"
-                chunk = recv_data['chunk']
-                local_blocks.extend(chunk)
-                batch_received += 1
-            
-            # If the last batch has fewer than n_task_per_proc，the remaining items are received using the final tag
-            # However, since the sender always sends n_task_per_proc times (even if the last batch is empty), we assume the sender has been adjusted accordingly
-            # In practice, status can be used for checking, but we simplify by assuming a fixed loop.
-        
-        #print(f'Rank {rank} (row {row}, col {col}): Hmatrix sub-blocks number {len(local_blocks) if local_blocks is not None else 0}')
-        
-        # Optional drawing processing
-        if plotHmatrix:
-            if rank == 0:
+            for batch in range(nbatches):
+                local_blocks.extend(comm.recv(source=0, tag=77 + batch))
+            return local_blocks
 
-                self.blocks_plot_mpi(blocks_to_process,lattice=True,Nrow=rows)
-        
-        return local_blocks
-    
+        assert len(blocks_to_process) == rows
+        for i, chunks in enumerate(blocks_to_process):
+            assert len(chunks) == cols
+            print(f'Row {i}: chunks lengths: {[len(chunk) for chunk in chunks]}')
+            for j, chunk in enumerate(chunks):
+                target_rank = i*cols + j
+                if target_rank == 0:
+                    continue
+                nbatches = min(50, len(chunk))
+                comm.send(nbatches, dest=target_rank, tag=76)
+                for batch in range(nbatches):
+                    start = batch*len(chunk)//nbatches
+                    end = (batch+1)*len(chunk)//nbatches
+                    comm.send(chunk[start:end], dest=target_rank, tag=77 + batch)
+
+        if plotHmatrix:
+            self.blocks_plot_mpi(blocks_to_process, lattice=True, Nrow=rows)
+        return blocks_to_process[0][0]
+
     def blocks_process_MVM_(self, xvector, blocks_to_process, type):
         yvector = np.zeros(len(xvector))
 
@@ -2041,50 +2026,29 @@ class BlockTree:
         return yvector
 
 
-    def blocks_process_MVM(self,slip1,slip2,blocks_to_process):
-        yvector1=np.zeros(len(slip1))
-        yvector2=np.zeros(len(slip1))
-        yvector3=np.zeros(len(slip1))
-        for i in range(len(blocks_to_process)):
-            block=blocks_to_process[i]
-            rows = block.row_cluster
-            cols = block.col_cluster
-            if(hasattr(blocks_to_process[i], 'judaca') and blocks_to_process[i].judaca==True):
-                
-                Bs = block.B[:, 0::3]
-                Bd = block.B[:, 1::3]
-                tmp = (
-                    Bs @ slip1[cols]
-                    + Bd @ slip2[cols]
-                )
-
-                yout = block.A @ tmp
-
-
-                yvector1[rows] += yout[0::3]
-                yvector2[rows] += yout[1::3]
-                yvector3[rows] += yout[2::3]
+    def blocks_process_MVM(self, slip1, slip2, blocks_to_process, *,
+                           row_indices=None, row_count=None, components=(0, 1, 2)):
+        """Multiply dense/ACA blocks, optionally accumulating into a compact row buffer."""
+        output = tuple(np.zeros(len(slip1) if row_count is None else row_count)
+                       for _ in components)
+        if row_indices is None:
+            row_indices = (block.row_cluster for block in blocks_to_process)
+        for block, rows in zip(blocks_to_process, row_indices):
+            s1, s2 = slip1[block.col_cluster], slip2[block.col_cluster]
+            if getattr(block, 'judaca', False):
+                tmp = block.B[:, 0::3] @ s1 + block.B[:, 1::3] @ s2
+                if components == (2,):
+                    output[0][rows] += block.A[2::3] @ tmp
+                else:
+                    y = block.A @ tmp
+                    for component, vector in zip(components, output):
+                        vector[rows] += y[component::3]
             else:
-                s1 = slip1[cols]
-                s2 = slip2[cols]
-
-                yvector1[rows] += (
-                    block.Mf_A1s @ s1
-                    + block.Mf_A1d @ s2
-                )
-
-                yvector2[rows] += (
-                    block.Mf_A2s @ s1
-                    + block.Mf_A2d @ s2
-                )
-
-                yvector3[rows] += (
-                    block.Mf_Bs @ s1
-                    + block.Mf_Bd @ s2
-                )
-
-
-        return yvector1,yvector2,yvector3
+                strike = (block.Mf_A1s, block.Mf_A2s, block.Mf_Bs)
+                dip = (block.Mf_A1d, block.Mf_A2d, block.Mf_Bd)
+                for component, vector in zip(components, output):
+                    vector[rows] += strike[component] @ s1 + dip[component] @ s2
+        return output
 
 
     '''Matrix and vector product calculation'''
@@ -2352,24 +2316,15 @@ class Hmatrix:
             # reorder = False
             # config.init_cart(self.dims,periods=periods, reorder=reorder)
             # cart_comm = config.get_cart()
-            Nd=self.dims[0]
-            NI=len(self.root_block.row_index)
-            for i in range(len(LMblocks_to_process)):
-                
-                row_cluster_indice=LMblocks_to_process[i].row_cluster
-                col_cluster_indice=LMblocks_to_process[i].col_cluster
-                row_index=LMblocks_to_process[i].row_index
-                col_index=LMblocks_to_process[i].col_index
-                rowI=round((LMblocks_to_process[i].row_index[-1]+1)/NI*Nd)-1
-                colI=round((LMblocks_to_process[i].col_index[-1]+1)/NI*Nd)-1
-                cart_coords.append([rowI,colI])
-                # #print(rowI,colI)
-                # #if(rowI == 0 and colI == 0):
-                # target_coords = [rowI, colI]
-                # target_rank = cart_comm.Get_cart_rank(target_coords)
-                # print(target_coords,target_rank)
-                # index_LTM.append(target_rank)
-                cluster = np.arange(len(self.xg))
+            row_order = {start: i for i, start in
+                         enumerate(sorted({block.row_index[0] for block in LMblocks_to_process}))}
+            col_order = {start: i for i, start in
+                         enumerate(sorted({block.col_index[0] for block in LMblocks_to_process}))}
+            for block in LMblocks_to_process:
+                row_cluster_indice, col_cluster_indice = block.row_cluster, block.col_cluster
+                row_index, col_index = block.row_index, block.col_index
+                cart_coords.append([row_order[row_index[0]], col_order[col_index[0]]])
+                cluster = self.cluster
                 cluster_raw =build_block_tree(cluster[row_cluster_indice], self.xg[row_cluster_indice])
                 cluster_col =build_block_tree(cluster[col_cluster_indice], self.xg[col_cluster_indice])
                 
@@ -2418,13 +2373,9 @@ class Hmatrix:
         #cart_comm = comm.Create_cart(dims=self.dims, periods=periods, reorder=reorder)
         if(rank==0):
             #procs_rows, procs_cols = dims
-            Nd=self.dims[0]
-            NI=len(self.root_block.row_index)
             LMblocks_to_process=self.collect_blocks(self.root_block)
             Coord=[]
-            for i in range(len(LMblocks_to_process)):
-                rowI=round((LMblocks_to_process[i].row_index[-1]+1)/NI*Nd)-1
-                colI=round((LMblocks_to_process[i].col_index[-1]+1)/NI*Nd)-1
+            for i, (rowI, colI) in enumerate(self.cart_coords):
                 Coord.append([rowI, colI])
                 #print(rowI,colI)
                 #if(rowI == 0 and colI == 0):
@@ -2629,36 +2580,16 @@ class Hmatrix:
         :return: Block object
         """
 
-        hf_Nindex=int(len(row_index)/2)
-        
-        
-        
-        #if(len(row_cluster.indices)>5000 or len(col_cluster.indices)>5000):
-        #    jud_admis=False
-        #if(depth<maxdepth):
-        if(len(row_cluster.indices) <= mini_leaf or len(col_cluster.indices) <= mini_leaf):
-            print('elements are too few!')
-            return
+        if depth == maxdepth:
+            return Block(row_cluster.indices, col_cluster.indices, row_index, col_index, level=depth)
 
-        if(depth == maxdepth):
-            # Termination condition: reaching the maximum depth or the matrix block is too small to be further divided
-            return Block(row_cluster.indices,col_cluster.indices,row_index,col_index, level=depth)
-        # else:
-        #     jud_admis=is_admissible(row_cluster.indices,col_cluster.indices,points, eta=2.0)
-        #     if jud_admis == True or (len(row_cluster.indices) <= mini_leaf or len(col_cluster.indices) <= mini_leaf):
-        #         # Termination condition: reaching the maximum depth or the matrix block is too small to be further divided
-        #         return Block(row_cluster.indices,col_cluster.indices,row_index,col_index, level=depth)
-
-        
-        row_cluster_left=row_cluster.left
-        row_cluster_right=row_cluster.right
-        col_cluster_left=col_cluster.left
-        col_cluster_right=col_cluster.right
-
-
-        if((row_cluster_left==None) or (row_cluster_right==None) or (col_cluster_left==None) or (col_cluster_right==None)):
-            return Block(row_cluster.indices,col_cluster.indices,row_index,col_index, level=depth)
-
+        row_cluster_left, row_cluster_right = row_cluster.left, row_cluster.right
+        col_cluster_left, col_cluster_right = col_cluster.left, col_cluster.right
+        if any(node is None for node in (row_cluster_left, row_cluster_right,
+                                         col_cluster_left, col_cluster_right)):
+            raise ValueError('Lattice Partitioning depth is too large for the fault clusters')
+        row_split = len(row_cluster_left.indices)
+        col_split = len(col_cluster_left.indices)
         # rowleftsize=len(row_cluster_left.indices)
         # rowrightsize=len(row_cluster_right.indices)
         # colleftsize=len(col_cluster_left.indices)
@@ -2682,13 +2613,13 @@ class Hmatrix:
         # Create four sub-blocks
         children = [
             self.create_recursive_truncation_blocks(row_cluster_left, col_cluster_left,
-                            row_index[:hf_Nindex],col_index[:hf_Nindex],points, plotHmatrix,maxdepth,mini_leaf,depth + 1),
+                            row_index[:row_split],col_index[:col_split],points, plotHmatrix,maxdepth,mini_leaf,depth + 1),
             self.create_recursive_truncation_blocks(row_cluster_left, col_cluster_right,
-                            row_index[:hf_Nindex],col_index[hf_Nindex:],points, plotHmatrix,maxdepth,mini_leaf,depth + 1),
+                            row_index[:row_split],col_index[col_split:],points, plotHmatrix,maxdepth,mini_leaf,depth + 1),
             self.create_recursive_truncation_blocks(row_cluster_right, col_cluster_left, 
-                            row_index[hf_Nindex:],col_index[:hf_Nindex],points,plotHmatrix,maxdepth,mini_leaf,depth + 1),
+                            row_index[row_split:],col_index[:col_split],points,plotHmatrix,maxdepth,mini_leaf,depth + 1),
             self.create_recursive_truncation_blocks(row_cluster_right, col_cluster_right, 
-                            row_index[hf_Nindex:],col_index[hf_Nindex:],points,plotHmatrix,maxdepth,mini_leaf,depth + 1),
+                            row_index[row_split:],col_index[col_split:],points,plotHmatrix,maxdepth,mini_leaf,depth + 1),
         ]
 
         return Block(row_cluster.indices,col_cluster.indices,row_index,col_index,children=children, level=depth)
@@ -2770,14 +2701,3 @@ class Hmatrix:
 #         plt.savefig('HmatrixStru.png',dpi=500)
 #         #plt.show()
 #     return tree_block
-
-
-
-
-
-
-
-
-
-    
-

@@ -70,7 +70,7 @@ PyQuake3D supports Python 3.8 and above, so there is no need to specify any vers
 ```bash
 python -m pip install -e .
 ```
-Install cupy if you want to use GPU acceleration, we recommened to use conda (e.g. CUDA 11.8):conda install -c conda-forge cupy cudatoolkit=11.8
+For the FP64 mixed-block kernel, install a CUDA-enabled PyTorch build and a CuPy package matching your CUDA runtime. The CPU entry point does not import either package. Rebuild the native extensions under `greenfunc` after updating the C++ sources.
 
 ### Install Greenfuntions C++ environment
 
@@ -118,13 +118,25 @@ mpirun -n 10 python -m pyquake3d.main_mpi -g para/Lab-model/lab.msh -p para/Lab-
 ```
 
 ## For MPI GPU version, use the following command:
-python -g --inputgeo <input_geometry_file> -p --inputpara <input_parameter_file>
 ```bash
 mpirun -n <N> python -m pyquake3d.main_gpu_mpi -g <input_geometry_file> -p <input_parameter_file>
 ```
 Ensure you modify the input parameter (`parameter.txt`) as follows:
 - GPU: True
 - GPU_cores: 1
+
+The GPU entry point packs dense blocks and low-rank factors once per MPI rank. The log reports `mixed CUDA buffers` for the CuPy kernel. With CUDA PyTorch alone, it uses grouped PyTorch products. Without a visible CUDA device, it uses the CPU operator. The GPU entry point checks a deterministic test vector against CPU products before time integration.
+
+The CPU and GPU solvers share the adaptive Runge–Kutta integrator. Both support elastic surface fields at the `outsteps` interval. The defaults are shown below. Set both output switches to `False` to skip surface evaluation.
+
+```text
+output_surface_displacement: True
+output_surface_velocity: False
+output_surface_spacing_km: 4
+output_surface_padding_km: 40
+```
+
+Use `python -m pyquake3d.main_volume_mpi --help` for standalone elastic volume kernels. Run `python -m unittest discover -s tests -v` after building the native extensions.
 
 ## Parameters Setting
 The simulation parameters are implemented by modifying the parameter.txt file, rather than by changing the source code. The heterogeneous stress and friction parameters are imported from external files. Please refer to [Code Manual](https://pyquake3d.readthedocs.io/en/latest/)  for description of parameter details. 
